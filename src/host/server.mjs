@@ -56,6 +56,7 @@ export function createHostServer({ port = 9333, host = "127.0.0.1", log = () => 
   const inventory = createInventory({
     log,
     tokenFor: (abs, kind, extra) => tokens.tokenFor(abs, kind, extra),
+    pruneTokens: (keep) => tokens.prune(keep),
   });
 
   const stats = { startedAt: Date.now(), requests: 0, served: 0, servedBytes: 0, uploads: 0, errors: [] };
@@ -389,6 +390,12 @@ export function createHostServer({ port = 9333, host = "127.0.0.1", log = () => 
           sendJson(res, 200, { ok: true, panel: true });
           return;
         }
+        case "shutdown": {
+          if (req.method !== "POST") return sendText(res, 405, "method not allowed");
+          sendJson(res, 200, { ok: true, stopping: true });
+          if (onEvent) setImmediate(() => onEvent({ type: "shutdown" }));
+          return;
+        }
         case "apply": return handleApply(req, res).catch((e) => { noteError("apply", e); sendJson(res, 500, { ok: false, error: "error" }); });
         case "status": return handleStatus(req, res);
         case "diag-log": return handleDiagLog(req, res, url);
@@ -471,7 +478,11 @@ export function createHostServer({ port = 9333, host = "127.0.0.1", log = () => 
   }
 
   function close() {
-    return new Promise((r) => server.close(() => r()));
+    return new Promise((r) => {
+      try { server.closeIdleConnections?.(); } catch {}
+      server.close(() => r());
+      try { server.closeAllConnections?.(); } catch {}
+    });
   }
 
   return {

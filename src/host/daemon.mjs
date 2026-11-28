@@ -23,10 +23,12 @@ import { createHostServer } from "./server.mjs";
 import { createInjector } from "./injector.mjs";
 import { createController } from "./controller.mjs";
 import { pickCdpPort, describePick } from "./port-pick.mjs";
+import { acquireLock, readLock } from "./lock.mjs";
 
 export const RUNTIME_PATH = join(DIRS.root, "runtime.json");
 export const LOG_PATH = join(DIRS.root, "cwe.log");
 export const PID_PATH = join(DIRS.root, "cwe.pid");
+export const DAEMON_LOCK_PATH = join(DIRS.root, "daemon.lock");
 const LOG_MAX = 2 * 1024 * 1024;
 
 export function readRuntime() {
@@ -46,9 +48,22 @@ export function writeRuntime(obj) {
   } catch { /* 写不了就算了，别让守护因为一个文件挂掉 */ }
 }
 
-export function clearRuntime() {
-  try { if (existsSync(RUNTIME_PATH)) unlinkSync(RUNTIME_PATH); } catch {}
-  try { if (existsSync(PID_PATH)) unlinkSync(PID_PATH); } catch {}
+export function clearRuntime(expectedPid = null) {
+  try {
+    if (existsSync(RUNTIME_PATH)) {
+      if (expectedPid == null || readRuntime()?.pid === expectedPid) unlinkSync(RUNTIME_PATH);
+    }
+  } catch {}
+  try {
+    if (existsSync(PID_PATH)) {
+      const cur = Number(readFileSync(PID_PATH, "utf8").trim()) || null;
+      if (expectedPid == null || cur === expectedPid) unlinkSync(PID_PATH);
+    }
+  } catch {}
+}
+
+export function readDaemonLock() {
+  return readLock(DAEMON_LOCK_PATH);
 }
 
 /**
@@ -96,101 +111,155 @@ function rotateLog() {
  * 启动守护。返回 { port, url, server, injector, controller, close }。
  * 注意：这是「已经 listen 成功」之后才返回的；失败会 reject（端口占用重试在 server 内部）。
  */
-export async function startDaemon({ port = null, host = "127.0.0.1", verbose = false } = {}) {
+export async function startDaemon({
+  port = null,
+  host = "127.0.0.1",
+  verbose = false,
+  managedBy = "standalone",
+  onShutdown = null,
+  idleShutdownMs = 0,
+  singleInstance = true,
+} = {}) {
   ensureDataDirs();
   rotateLog();
   const log = makeLogger(verbose);
   loadConfig();
 
-  const cfg = getConfig();
-  const wantPort = Number(port || cfg.cwePort || 9333) || 9333;
-  // 端口不能直接拿来就用：Codex 用 --remote-debugging-port=P 启动，P 要是被别的
-  // 程序占着，它那个监听根本绑不上，注入器只能一直等 —— 日志干净得像「没事发生」。
-  // 所以先挑：同段里已经有一个 DevTools 端点就复用它（重启守护时这是常态），
-  // 否则找第一个真正空闲的端口。
-  const pick = await pickCdpPort(wantPort);
-  const cdpPort = pick.port;
-  log("info", "cdp " + describePick(pick, wantPort));
-
-  let injectorRef = null;
-  const server = createHostServer({
-    port: 0,
-    host,
-    log,
-    onEvent: (ev) => {
-      // 任何设置 / 上传 / 删除事件都重推一次 payload（幂等，不做增量）
-      if (!injectorRef) return;
-      if (!ev) return;
-      if (ev.type === "panel-open") {
-        // 面板本身住在页面里；这里只负责把它叫出来。
-        injectorRef.evaluate("window.__CWE && window.__CWE.panel && window.__CWE.panel.show()", { awaitPromise: false })
-          .catch(() => {});
-        return;
-      }
-      if (ev.type === "rotation-next") {
-        // 视频播完触发：只在组 trigger=videoEnd 时推进（controller 自己会判）。
-        controllerRef && controllerRef.push({ reason: "rotation-video-end", advance: true }).catch(() => {});
-        return;
-      }
-      if (ev.type === "settings" || ev.type === "apply" || ev.type === "upload" || ev.type === "remove") {
-        controllerRef && controllerRef.push({ reason: "event:" + ev.type }).catch(() => {});
-      }
-    },
-  });
-
-  const listenOut = await server.listen(0);
-  log("info", "http listening " + listenOut.url);
-
-  const injector = createInjector({ port: cdpPort, log });
-  injectorRef = injector;
-
-  const controller = createController({ server, injector, log });
-  var controllerRef = controller;
-
-  writeRuntime({
-    port: listenOut.port,
-    url: listenOut.url,
-    cdpPort: cdpPort,
-    // wantPort 和 cdpPort 不同时说明配置里的端口被占了 —— 外部工具看 runtime.json
-    // 就能知道「我该连哪个」，不用自己再猜一遍。
-    cdpPortPreferred: wantPort,
-    cdpPortState: pick.state,
-    pid: process.pid,
-    startedAt: Date.now(),
-    version: readOwnVersion(),
-    prefix: "/wallpaper-engine",
-    panel: listenOut.url + "/wallpaper-engine/panel",
-  });
-  try { writeFileSync(PID_PATH, String(process.pid), "utf8"); } catch {}
-
-  // 连接前缓存首份 payload，找到主窗口后直接准备媒体。
-  if (getConfig().cweInjectOnStart !== false) {
-    await controller.start().catch((e) => log("warn", "controller.start 失败: " + (e && e.message || e)));
+  // 原子单实例锁：在挑端口、绑 HTTP 之前就抢锁，彻底消除 cwe start / cwe-watch / MCP
+  // 并发启动时互相覆盖 runtime.json、遗留孤儿守护进程的问题。
+  let lock = null;
+  if (singleInstance) {
+    const scriptTag = managedBy === "watch" ? "cwe-watch.mjs" : "cwe.mjs";
+    lock = acquireLock(DAEMON_LOCK_PATH, { role: "daemon", script: scriptTag, extra: { managedBy } });
+    if (!lock.acquired) {
+      const err = new Error("已有守护进程在运行 (pid=" + (lock.owner?.pid || "?") + ")");
+      err.code = "CWE_ALREADY_RUNNING";
+      err.owner = lock.owner;
+      throw err;
+    }
   }
-  await injector.start().catch((e) => log("warn", "injector.start 失败: " + (e && e.message || e)));
+  const onProcessExit = () => {
+    try { lock?.release(); } catch {}
+  };
+  process.once("exit", onProcessExit);
 
   let closed = false;
-  async function close() {
-    if (closed) return;
-    closed = true;
-    log("info", "shutdown");
-    try { await controller.stop(); } catch {}
-    try { await injector.stop(); } catch {}
-    try { await server.close(); } catch {}
-    clearRuntime();
+  let idleTimer = null;
+  let server = null;
+  let injector = null;
+  let controller = null;
+
+  function clearIdleTimer() {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+  }
+  function armIdleTimer() {
+    clearIdleTimer();
+    if (!idleShutdownMs || idleShutdownMs <= 0 || closed) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (closed || injector?.connected) return;
+      log("info", "CDP 长时间未连接（" + Math.round(idleShutdownMs / 1000) + "s），自动退出释放进程");
+      close("idle").catch(() => {});
+    }, idleShutdownMs);
+    if (idleTimer.unref) idleTimer.unref();
   }
 
-  return {
-    port: listenOut.port,
-    url: listenOut.url,
-    server,
-    injector,
-    controller,
-    log,
-    close,
-    get config() { return getConfig(); },
-    configPath: CONFIG_PATH,
-  };
+  async function close(reason = "shutdown") {
+    if (closed) return;
+    closed = true;
+    clearIdleTimer();
+    process.removeListener("exit", onProcessExit);
+    log("info", "shutdown (" + reason + ")");
+    try { await controller?.stop(); } catch {}
+    try { await injector?.stop(); } catch {}
+    try { await server?.close(); } catch {}
+    clearRuntime(process.pid);
+    try { lock?.release(); } catch {}
+    try { onShutdown?.(reason); } catch {}
+  }
+
+  try {
+    const cfg = getConfig();
+    const wantPort = Number(port || cfg.cwePort || 9333) || 9333;
+    const pick = await pickCdpPort(wantPort);
+    const cdpPort = pick.port;
+    log("info", "cdp " + describePick(pick, wantPort));
+
+    server = createHostServer({
+      port: 0,
+      host,
+      log,
+      onEvent: (ev) => {
+        if (!ev) return;
+        if (ev.type === "shutdown") {
+          close("http-shutdown").catch(() => {});
+          return;
+        }
+        if (!injector) return;
+        if (ev.type === "panel-open") {
+          injector.evaluate("window.__CWE && window.__CWE.panel && window.__CWE.panel.show()", { awaitPromise: false })
+            .catch(() => {});
+          return;
+        }
+        if (ev.type === "rotation-next") {
+          controller && controller.push({ reason: "rotation-video-end", advance: true }).catch(() => {});
+          return;
+        }
+        if (ev.type === "settings" || ev.type === "apply" || ev.type === "upload" || ev.type === "remove") {
+          controller && controller.push({ reason: "event:" + ev.type }).catch(() => {});
+        }
+      },
+    });
+
+    const listenOut = await server.listen(0);
+    log("info", "http listening " + listenOut.url);
+
+    injector = createInjector({
+      port: cdpPort,
+      log,
+      onConnect: () => clearIdleTimer(),
+      onDisconnect: () => armIdleTimer(),
+    });
+    controller = createController({ server, injector, log });
+
+    writeRuntime({
+      port: listenOut.port,
+      url: listenOut.url,
+      cdpPort: cdpPort,
+      cdpPortPreferred: wantPort,
+      cdpPortState: pick.state,
+      pid: process.pid,
+      managedBy,
+      startedAt: Date.now(),
+      version: readOwnVersion(),
+      prefix: "/wallpaper-engine",
+      panel: listenOut.url + "/wallpaper-engine/panel",
+    });
+    try { writeFileSync(PID_PATH, String(process.pid), "utf8"); } catch {}
+
+    if (getConfig().cweInjectOnStart !== false) {
+      await controller.start().catch((e) => log("warn", "controller.start 失败: " + (e && e.message || e)));
+    }
+    await injector.start().catch((e) => log("warn", "injector.start 失败: " + (e && e.message || e)));
+    if (!injector.connected) armIdleTimer();
+
+    return {
+      port: listenOut.port,
+      url: listenOut.url,
+      cdpPort,
+      managedBy,
+      server,
+      injector,
+      controller,
+      log,
+      close,
+      get config() { return getConfig(); },
+      configPath: CONFIG_PATH,
+    };
+  } catch (err) {
+    await close("init-error");
+    throw err;
+  }
 }
 
 /** 读配置里「该用什么 CDP 端口」。 */

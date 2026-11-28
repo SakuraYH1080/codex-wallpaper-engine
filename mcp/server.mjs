@@ -16,14 +16,20 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join, resolve, dirname } from "node:path";
 import { homedir } from "node:os";
+import { findAppBinary } from "../src/host/app-path.mjs";
+import { pickCdpPort } from "../src/host/port-pick.mjs";
+import { desiredCdpPort } from "../src/host/daemon.mjs";
+import { probePort } from "../src/host/cdp.mjs";
+import { clearStaleSingleton, isPidAlive, launchCodexApp, readLock, readSingletonInfo } from "../src/host/lock.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..");
 const CWE_BIN = join(ROOT, "bin", "cwe.mjs");
 const DATA_DIR = process.env.CWE_DATA_DIR || join(homedir(), ".codex-wallpaper-engine");
 const RUNTIME_PATH = join(DATA_DIR, "runtime.json");
+const DAEMON_LOCK_PATH = join(DATA_DIR, "daemon.lock");
 const PREFIX = "/wallpaper-engine";
-const SERVER_VERSION = "0.4.2";
+const SERVER_VERSION = "0.5.0";
 
 function readRuntime() {
   try {
@@ -73,15 +79,20 @@ async function ensureDaemon() {
 
   if (!daemonStarting) {
     daemonStarting = (async () => {
-      try {
-        const child = spawn(resolveNode(), [CWE_BIN, "start"], {
-          cwd: ROOT,
-          detached: true,
-          stdio: "ignore",
-        });
-        child.unref();
-      } catch {
-        /* 起不来就让下面的轮询超时，把原因交给工具层 */
+      // 若已有守护正在抢锁初始化，直接等待它就绪，绝不再起第二个进程
+      const lockOwner = readLock(DAEMON_LOCK_PATH);
+      const alreadyBooting = !!(lockOwner && isPidAlive(lockOwner.pid));
+      if (!alreadyBooting) {
+        try {
+          const child = spawn(resolveNode(), [CWE_BIN, "start", "--detach", "--idle-exit", "120"], {
+            cwd: ROOT,
+            detached: true,
+            stdio: "ignore",
+          });
+          child.unref();
+        } catch {
+          /* 起不来就让下面的轮询超时，把原因交给工具层 */
+        }
       }
       for (let i = 0; i < 75; i++) {
         await new Promise((r) => setTimeout(r, 200));
@@ -96,17 +107,17 @@ async function ensureDaemon() {
   return { ok: false, base: null, started: true };
 }
 
-async function api(pathname, opts) {
+async function api(pathname, opts, timeoutMs = 8000) {
   const d = await ensureDaemon();
   if (!d.ok) throw new Error("壁纸宿主起不来。先手动跑一次：node bin/cwe.mjs start，看 " + join(DATA_DIR, "cwe.log"));
-  return httpJson(d.base + PREFIX + pathname, opts || {});
+  return httpJson(d.base + PREFIX + pathname, opts || {}, timeoutMs);
 }
 
-/** 宿主 base URL；runtime.json 缺失时给一条人话，而不是让上层拼出 "null/wallpaper-engine"。 */
-function base0() {
-  const rt = readRuntime();
-  if (!rt || !rt.url) throw new Error("壁纸宿主还没起来。先跑一次：node bin/cwe.mjs start");
-  return rt.url;
+/** 获取宿主 base URL（必要时按需拉起守护，避免 runtime.json 未就绪时崩溃）。 */
+async function ensureBase() {
+  const d = await ensureDaemon();
+  if (!d.ok) throw new Error("壁纸宿主起不来。先手动跑一次：node bin/cwe.mjs start");
+  return d.base;
 }
 
 /** 让宿主把当前配置重推一次（换图/换字体之后，页面要立刻看见）。失败不致命。 */
@@ -363,13 +374,39 @@ async function callTool(name, args) {
   switch (name) {
     case "wallpaper_status": {
       const rt = readRuntime();
+      if (rt && rt.url && (await probe(rt.url))) {
+        const st = await httpJson(rt.url + PREFIX + "/status", {}, 6000);
+        return text({
+          daemon: "running",
+          managedBy: rt.managedBy || "standalone",
+          host: rt.url,
+          cdpPort: rt.cdpPort,
+          startedNow: false,
+          status: st.body,
+          runtimePath: RUNTIME_PATH,
+        });
+      }
+      // 宿主没跑时，先确认调试端口是否存在：没有 CDP 时不要白白拉起一个常驻守护进程
+      const wantPort = desiredCdpPort();
+      const cdp = await probePort(wantPort, { timeoutMs: 800 });
+      if (!cdp) {
+        return text({
+          daemon: "stopped",
+          cdpAvailable: false,
+          cdpPort: wantPort,
+          hint: "当前未检测到 Codex 调试端口（" + wantPort + "），未拉起多余守护进程。需要壁纸时请退出 Codex 并通过 cwe launch 或开启 cwe autostart on 重新启动。",
+          runtimePath: RUNTIME_PATH,
+        });
+      }
       const d = await ensureDaemon();
       if (!d.ok) return text({ daemon: "起不来", runtimePath: RUNTIME_PATH, log: join(DATA_DIR, "cwe.log") });
+      const curRt = readRuntime();
       const st = await httpJson(d.base + PREFIX + "/status", {}, 6000);
       return text({
         daemon: "running",
+        managedBy: curRt?.managedBy || "standalone",
         host: d.base,
-        cdpPort: rt && rt.cdpPort,
+        cdpPort: curRt && curRt.cdpPort,
         startedNow: d.started,
         status: st.body,
         runtimePath: RUNTIME_PATH,
@@ -436,10 +473,8 @@ async function callTool(name, args) {
       return text({ ok: true, applied: out });
     }
     case "wallpaper_panel": {
-      const r = await api("/apply", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-      void r;
-      const base = readRuntime();
-      const open = await httpJson((base && base.url) + PREFIX + "/panel-open", { method: "POST" }, 5000).catch(() => null);
+      await api("/apply", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      const open = await api("/panel-open", { method: "POST" }, 5000).catch(() => null);
       return text({
         ok: true,
         hint: "面板已重新推送。若没看到，在 Codex 窗口按 ⌥⌘W（Windows 为 Alt+Ctrl+W）唤出。",
@@ -487,17 +522,44 @@ async function callTool(name, args) {
       return text({ ok: r.ok, result: r.body });
     }
     case "wallpaper_launch_codex": {
-      const port = Number((args && args.port) || 9333);
-      const app = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT";
-      const child = spawn(app, ["--remote-debugging-port=" + String(port)], { detached: true, stdio: "ignore" });
-      child.unref();
-      return text({ launched: app, port, note: "新实例已带调试端口启动；等 5-10 秒再跑 wallpaper_status。" });
+      const app = findAppBinary();
+      if (!app) throw new Error("找不到 Codex / ChatGPT 桌面端可执行文件，请设置 CWE_APP_BIN");
+      const preferred = Number((args && args.port) || desiredCdpPort());
+      const pick = await pickCdpPort(preferred);
+      if (pick.state === "cdp") {
+        return text({
+          alreadyRunning: true,
+          port: pick.port,
+          note: "调试端口 " + pick.port + " 已有 Codex 实例在监听，无需重复启动。",
+        });
+      }
+      if (app.bundle) {
+        const sInfo = readSingletonInfo(app.bundle);
+        if (sInfo && sInfo.alive) {
+          return text({
+            alreadyRunningWithoutCdp: true,
+            pid: sInfo.pid,
+            port: pick.port,
+            note: "Codex（pid=" + sInfo.pid + "）已在运行但未带调试端口；为避免多开冲突或中断当前会话/Work 模式，请先退出 Codex（⌘Q）后再重新启动。",
+          });
+        }
+        clearStaleSingleton(app.bundle);
+      }
+      const launched = launchCodexApp(app, pick.port);
+      if (!launched.ok) throw new Error("启动 Codex 失败：" + (launched.error || "未知"));
+      return text({
+        launched: app.bundle || app.bin,
+        method: launched.method,
+        port: pick.port,
+        note: "已通过 " + launched.method + " 带调试端口启动 Codex；等 5-10 秒再跑 wallpaper_status。",
+      });
     }
     case "wallpaper_mascot": {
       const action = String((args && args.action) || "status");
-      const cur = await httpJson(readRuntime().url + PREFIX + "/mascot", { method: "HEAD" }, 5000).catch(() => null);
+      const base = await ensureBase();
+      const cur = await httpJson(base + PREFIX + "/mascot", { method: "HEAD" }, 5000).catch(() => null);
       if (action === "status") {
-        return text({ set: !!(cur && cur.ok), url: (cur && cur.ok) ? readRuntime().url + PREFIX + "/mascot" : null });
+        return text({ set: !!(cur && cur.ok), url: (cur && cur.ok) ? base + PREFIX + "/mascot" : null });
       }
       if (action === "clear") {
         const r = await api("/mascot", { method: "DELETE" });
@@ -513,14 +575,15 @@ async function callTool(name, args) {
       }, 30000);
       if (!r.ok) throw new Error("设置失败：" + JSON.stringify(r.body).slice(0, 300));
       await refresh();
-      return text({ ok: true, mascot: r.body, url: readRuntime().url + PREFIX + "/mascot" });
+      return text({ ok: true, mascot: r.body, url: base + PREFIX + "/mascot" });
     }
     case "wallpaper_avatar": {
       const action = String((args && args.action) || "status");
+      const base = await ensureBase();
       if (action === "status") {
         const out = {};
         for (const side of ["user", "ai"]) {
-          const h = await httpJson(readRuntime().url + PREFIX + "/avatar/" + side, { method: "HEAD" }, 5000).catch(() => null);
+          const h = await httpJson(base + PREFIX + "/avatar/" + side, { method: "HEAD" }, 5000).catch(() => null);
           out[side] = !!(h && h.ok);
         }
         return text(out);
@@ -551,8 +614,9 @@ async function callTool(name, args) {
         return text(r.body);
       }
       if (!id) throw new Error("缺少 id");
+      const base = await ensureBase();
       if (action === "get") {
-        const r = await httpJson(base0() + PREFIX + "/fontsets/get/" + encodeURIComponent(id), {}, 6000);
+        const r = await httpJson(base + PREFIX + "/fontsets/get/" + encodeURIComponent(id), {}, 6000);
         if (!r.ok) throw new Error("没有这套字体集：" + id);
         return text(r.body);
       }
@@ -566,14 +630,15 @@ async function callTool(name, args) {
         return text({ ok: true, fontSetId: s.body.config && s.body.config.fontSetId });
       }
       if (action === "delete") {
-        const r = await httpJson(base0() + PREFIX + "/fontsets/delete/" + encodeURIComponent(id), { method: "DELETE" }, 8000);
+        const r = await httpJson(base + PREFIX + "/fontsets/delete/" + encodeURIComponent(id), { method: "DELETE" }, 8000);
         return text({ ok: r.ok, status: r.status, result: r.body });
       }
       throw new Error("未知 action：" + action);
     }
     case "wallpaper_system_fonts": {
+      const base = await ensureBase();
       const q = args && args.refresh ? "?refresh=1" : "";
-      const r = await httpJson(base0() + PREFIX + "/system-fonts" + q, {}, 20000);
+      const r = await httpJson(base + PREFIX + "/system-fonts" + q, {}, 20000);
       const b = r.body || {};
       const fonts = Array.isArray(b.fonts) ? b.fonts : [];
       return text({ source: b.source, count: fonts.length, fonts: fonts.slice(0, 300) });
@@ -776,10 +841,22 @@ async function callTool(name, args) {
 // ---- JSON-RPC over stdio ----
 
 function send(msg) {
-  process.stdout.write(JSON.stringify(msg) + "\n");
+  if (process.stdout.destroyed || !process.stdout.writable) return;
+  try {
+    process.stdout.write(JSON.stringify(msg) + "\n");
+  } catch {}
 }
 
+// 父进程（Codex 会话/Worktree）关闭管道时立刻退出，避免残留孤儿 MCP 进程。
+process.stdout.on("error", (err) => {
+  if (err && (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED")) process.exit(0);
+});
+
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+process.stdin.on("end", () => process.exit(0));
+process.on("SIGTERM", () => process.exit(0));
+process.on("SIGINT", () => process.exit(0));
 
 rl.on("line", async (line) => {
   const s = line.trim();

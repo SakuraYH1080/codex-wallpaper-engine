@@ -6,14 +6,26 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 export const MAIN_URL = "app://-/index.html";
 
+const AUXILIARY_ROUTE_RE = /^\/(?:avatar-overlay|detached-window|companion|mini|computer-use|cua|work-overlay|popout|overlay)(?:[/?#]|$)/i;
+
 export function isMainUrl(url, match = MAIN_URL) {
   if (typeof url !== "string" || url.split(/[?#]/, 1)[0] !== match) return false;
-  const initialRoute = new URL(url).searchParams.get("initialRoute");
-  return !/^\/(?:avatar-overlay|detached-window)(?:[/?#]|$)/.test(initialRoute || "");
+  let initialRoute = "";
+  try {
+    initialRoute = new URL(url).searchParams.get("initialRoute") || "";
+  } catch {
+    return false;
+  }
+  return !AUXILIARY_ROUTE_RE.test(initialRoute);
 }
 
 export function mainWindowExpression(match = MAIN_URL) {
-  return "self === top && (" + isMainUrl.toString() + ")(location.href," + JSON.stringify(match) + ")";
+  return "self === top && (" + ((url, m) => {
+    if (typeof url !== "string" || url.split(/[?#]/, 1)[0] !== m) return false;
+    let initialRoute = "";
+    try { initialRoute = new URL(url).searchParams.get("initialRoute") || ""; } catch { return false; }
+    return !/^\/(?:avatar-overlay|detached-window|companion|mini|computer-use|cua|work-overlay|popout|overlay)(?:[/?#]|$)/i.test(initialRoute);
+  }).toString() + ")(location.href," + JSON.stringify(match) + ")";
 }
 
 export class Cdp {
@@ -56,6 +68,9 @@ export class Cdp {
   }
 
   send(method, params = {}, timeoutMs = 30000) {
+    if (this.ws.readyState !== 1) {
+      return Promise.reject(new Error("cdp socket closed"));
+    }
     const id = ++this.seq;
     const payload = JSON.stringify({ id, method, params });
     return new Promise((resolve, reject) => {
@@ -64,7 +79,13 @@ export class Cdp {
         reject(new Error(`cdp timeout: ${method}`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.ws.send(payload);
+      try {
+        this.ws.send(payload);
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -110,9 +131,9 @@ export async function listPages(port, { all = false } = {}) {
 }
 
 /** 探测端口上是否有可用的 Electron 调试端点。 */
-export async function probePort(port) {
+export async function probePort(port, { timeoutMs = 1500 } = {}) {
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) });
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return null;
     const v = await res.json();
     return { ok: true, browser: v.Browser, wsUrl: v.webSocketDebuggerUrl };
@@ -121,13 +142,31 @@ export async function probePort(port) {
   }
 }
 
+/** 选出最像主窗口的 target：优先裸主路径（无 initialRoute），避免误连副窗或 Work 浮层。 */
+export function rankMainTargets(pages, match = MAIN_URL) {
+  const hit = (Array.isArray(pages) ? pages : []).filter((p) => p && isMainUrl(p.url, match));
+  if (hit.length <= 1) return hit;
+  const score = (p) => {
+    try {
+      const u = new URL(p.url);
+      const hasRoute = u.searchParams.has("initialRoute");
+      if (p.url === match) return 0;
+      if (!hasRoute) return 1;
+      return 2;
+    } catch {
+      return 3;
+    }
+  };
+  return hit.slice().sort((a, b) => score(a) - score(b));
+}
+
 /** 连接到主窗口 page target。主窗口路由可能带查询参数或 hash。 */
 export async function connectMain(port, { match = MAIN_URL, timeoutMs = 15000 } = {}) {
   const deadline = Date.now() + timeoutMs;
   let pages = [];
   for (;;) {
     try { pages = await listPages(port); } catch {}
-    const hit = pages.filter((p) => isMainUrl(p.url, match));
+    const hit = rankMainTargets(pages, match);
     if (hit.length) {
       const cdp = await Cdp.attach(hit[0].webSocketDebuggerUrl);
       return { cdp, target: hit[0] };

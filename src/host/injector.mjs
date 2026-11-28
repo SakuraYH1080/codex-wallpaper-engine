@@ -63,6 +63,11 @@ export function createInjector({
   bypassCsp = true,
   allowReload = true,
   onState = null,
+  onConnect = null,
+  onDisconnect = null,
+  // 看门狗周期。生产用 10s；回归测试会调小到几百毫秒，
+  // 否则「连续 N 次无响应」这条路径单纯等待就要 30 秒以上。
+  watchIntervalMs = 10000,
 } = {}) {
   // 宿主使用固定的 Codex 主窗口 URL。测试传入独立的本机页面。
   const onMain = mainWindowExpression(mainUrl);
@@ -71,18 +76,14 @@ export function createInjector({
   let stopped = false;
   let connecting = null;
   let reconnectTimer = null;
+  let reconnectAttempt = 0;
   let connectionEpoch = 0;
   let lastPayload = null;
   let lastReason = "apply";
   let watchTimer = null;
-  // 重载记账必须按「target + 文档」而不是只按 target：
-  // 旧写法一个窗口只允许重载一次，第一次自救之后，新文档再遇同样问题也不再重载。
+  // 每个主窗口 target 至多因 CSP 重载一次，避免切换 Work 模式 / 路由时反复刷新页面。
   const reloadAttempts = new Set();
-  const reloadKey = (id, doc) => id + "#" + doc;
-  const hasReloaded = (id) => {
-    for (const k of reloadAttempts) if (k.startsWith(id + "#")) return true;
-    return false;
-  };
+  const hasReloaded = (id) => reloadAttempts.has(id);
 
   const state = {
     port, connected: false, targetUrl: null, injected: false,
@@ -103,10 +104,14 @@ export function createInjector({
 
   function scheduleReconnect() {
     if (stopped || reconnectTimer) return;
+    // 指数退避：600ms → 1.2s → 2.4s → 4.8s → 9.6s → 10s，
+    // Codex 关闭或切换期间不再每 600ms 持续空打 loopback 端口。
+    const delay = Math.min(10000, 600 * Math.pow(2, Math.min(reconnectAttempt, 4)));
+    reconnectAttempt++;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       tryConnect();
-    }, 600);
+    }, delay);
   }
 
   function tryConnect() {
@@ -114,7 +119,9 @@ export function createInjector({
     if (!connecting) {
       connecting = connectOnce(++connectionEpoch).catch((e) => {
         if (stopped) return;
-        log("warn", "连不上主窗口: " + e.message);
+        if (reconnectAttempt <= 1 || reconnectAttempt % 10 === 0) {
+          log("warn", "连不上主窗口: " + e.message);
+        }
         scheduleReconnect();
       }).finally(() => { connecting = null; });
     }
@@ -122,7 +129,7 @@ export function createInjector({
   }
 
   async function connectOnce(epoch) {
-    if (!await probePort(port)) {
+    if (!await probePort(port, { timeoutMs: 800 })) {
       scheduleReconnect();
       return;
     }
@@ -135,8 +142,10 @@ export function createInjector({
       cdp, target, doc: 0, main: true, readyDoc: null, reloadingDoc: null,
       appliedDoc: null, appliedPayload: null, panelSource: null, work: null,
       retryTimer: null, retryAttempt: 0, timeOrigin: null, videoDoc: null, reloadAt: 0,
+      staleTicks: 0,
     };
     session = s;
+    reconnectAttempt = 0;
     state.targetUrl = mainUrl;
     state.lastAppliedAt = 0;
     state.lastError = null;
@@ -171,6 +180,7 @@ export function createInjector({
       state.targetUrl = null;
       state.lastAppliedAt = 0;
       pushState();
+      try { onDisconnect?.(); } catch {}
       scheduleReconnect();
     });
 
@@ -183,6 +193,7 @@ export function createInjector({
     if (session !== s) return;
     log("info", "已连上 Codex 主窗口");
     pushState();
+    try { onConnect?.(); } catch {}
     await flush(s);
   }
 
@@ -204,7 +215,7 @@ export function createInjector({
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") return "invalid-host";
     const health = await cdp.eval(inMain("(" + probeHost.toString() + ")(" + JSON.stringify(url.href) + ")"), { timeoutMs: 12000 });
     if (!isCurrent(s, doc) || health !== "csp-blocked") return health || "waiting-for-document";
-    if (!allowReload || reloadAttempts.has(reloadKey(target.id, doc))) return health;
+    if (!allowReload || reloadAttempts.has(target.id)) return health;
 
     const tree = await cdp.send("Page.getFrameTree", {}, 5000);
     const frame = tree.frameTree?.frame;
@@ -214,7 +225,7 @@ export function createInjector({
     if (!isCurrent(s, doc) || !lastPayload) return "waiting-for-document";
     state.cspBypassed = true;
     state.reloadedForCsp = true;
-    reloadAttempts.add(reloadKey(target.id, doc));
+    reloadAttempts.add(target.id);
     s.reloadingDoc = doc;
     s.reloadAt = Date.now();
     log("info", "当前文档的 CSP 拦截宿主，重新加载主窗口一次");
@@ -230,11 +241,12 @@ export function createInjector({
   async function ensureVideoActive(s, doc) {
     if (s.videoDoc === doc) return;
     s.videoDoc = doc;
-    // 背景窗口的视频有时要等渲染器恢复 active 才交出首帧。
+    // 仅当窗口处于后台隐藏态时恢复媒体生命周期，绝不长期伪造窗口焦点
+    // （Emulation.setFocusEmulationEnabled 会干扰 Electron 焦点切换与 GPT Work 模式）。
     try {
+      const vis = await s.cdp.eval(inMain("document.visibilityState"), { timeoutMs: 3000 });
+      if (!isCurrent(s, doc) || vis === "visible") return;
       await s.cdp.send("Page.setWebLifecycleState", { state: "active" }, 5000);
-      if (!isCurrent(s, doc)) return;
-      await s.cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, 5000);
       if (isCurrent(s, doc)) state.visibilityForced = true;
     } catch (e) {
       log("warn", "视频可见性命令不可用: " + e.message);
@@ -265,6 +277,36 @@ export function createInjector({
     if (!s || !isCurrent(s) || !lastPayload) return Promise.resolve({ ok: false, reason: "not-ready" });
     if (!s.work) s.work = sync(s).finally(() => { s.work = null; });
     return s.work;
+  }
+
+  /**
+   * CDP 会话僵死：target 被销毁（Codex 换代）、但 WebSocket 不派发 close 事件。
+   *
+   * 这种会话上任何 eval 都只会超时；而 watchTick 的 catch 过去直接 return，
+   * session 永远指着死会话，retryTimer 链在原地空转 —— 宿主进程活着、HTTP /status
+   * 也正常，看门人只看 /status 不会重启它。真机表现：插件彻底停摆，必须手动重启宿主
+   * （2026-11-23 12:45–12:53 实际发生）。
+   * 所以连续 STALE_TICKS 次无响应就主动丢掉这个会话、重连。
+   */
+  const STALE_TICKS = 3;
+
+  function dropStaleSession(s, why) {
+    if (session !== s) return;
+    log("warn", "CDP 会话已失效（" + why + "），丢掉重连");
+    clearRetry(s);
+    session = null;
+    state.targetUrl = null;
+    state.lastAppliedAt = 0;
+    state.lastError = why;
+    try { s.cdp.close(); } catch {}
+    pushState();
+    try { onDisconnect?.(); } catch {}
+    scheduleReconnect();
+  }
+
+  function markStale(s) {
+    s.staleTicks = (s.staleTicks || 0) + 1;
+    if (s.staleTicks >= STALE_TICKS) dropStaleSession(s, "连续 " + s.staleTicks + " 次无响应");
   }
 
   function clearRetry(s) {
@@ -309,17 +351,24 @@ export function createInjector({
     }, delay);
   }
 
-  // 看门狗：事件会丢，CDP 会话会静默；只要「当前文档该有壁纸却没有」就再推一轮。
+  // 看门狗：单次合并 RPC 同时探测文档 timeOrigin 与运行时存活状态，将周期性 CDP 往返减半。
   async function watchTick() {
     const s = session;
-    if (stopped || !s || s.work || s.retryTimer) return;
-    let origin = null;
+    if (stopped || !s || s.work) return;
+    let probe = null;
     try {
-      origin = await s.cdp.eval(inMain("performance.timeOrigin"), { timeoutMs: 3000 });
+      probe = await s.cdp.eval(
+        inMain("({o:performance.timeOrigin,a:!!(window.__CWE&&window.__CWE.version)})"),
+        { timeoutMs: 3000 }
+      );
+      s.staleTicks = 0;
     } catch {
+      markStale(s);
       return;
     }
     if (stopped || session !== s || !isCurrent(s)) return;
+    const origin = (probe && typeof probe === "object") ? probe.o : probe;
+    const alive = (probe && typeof probe === "object") ? probe.a === true : true;
     if (typeof origin === "number" && origin > 0 && origin !== s.timeOrigin) {
       const first = s.timeOrigin === null;
       s.timeOrigin = origin;
@@ -336,17 +385,6 @@ export function createInjector({
       }
     }
     if (!lastPayload) return;
-    // ★ 记账不等于事实。window.__CWE 被页面清掉（重载、Codex 自己换文档、SPA 换壳）时
-    // appliedDoc / lastAppliedAt 仍然指着旧账，于是看门狗和 apply 都以为「已经是最新的」，
-    // 再也不会推 —— 真机上表现为「宿主活着、CDP 通、页面却是裸的，怎么调都不生效」。
-    // 所以每一轮都去页面里看一眼运行时到底还在不在。
-    let alive = null;
-    try {
-      alive = await s.cdp.eval(inMain("!!(window.__CWE && window.__CWE.version)"), { timeoutMs: 3000 });
-    } catch {
-      return;
-    }
-    if (stopped || session !== s || !isCurrent(s)) return;
     if (alive !== true) {
       const wasApplied = s.appliedDoc !== null || !!state.lastAppliedAt;
       s.appliedDoc = null;
@@ -355,6 +393,7 @@ export function createInjector({
       state.lastAppliedAt = 0;
       if (wasApplied) log("info", "主窗口里找不到运行时（页面被重载或清空过），重新注入一次");
     }
+    if (s.retryTimer) return;
     if (s.appliedDoc !== s.doc || s.appliedPayload !== lastPayload || !state.lastAppliedAt) flush(s);
   }
 
@@ -379,6 +418,7 @@ export function createInjector({
           s.readyDoc = doc;
         }
         if (payload.enabled !== false && payload.wallpaper?.kind === "video") await ensureVideoActive(s, doc);
+        else s.videoDoc = null;
         if (!isCurrent(s, doc) || payload !== lastPayload) continue;
         out = await s.cdp.eval(inMain(runtimeExpression(payload)), { timeoutMs: 12000 });
         if (!isCurrent(s, doc)) continue;
@@ -398,6 +438,9 @@ export function createInjector({
         s.appliedPayload = payload;
       } catch (e) {
         if (!isCurrent(s, doc)) continue;
+        // 传输层超时 = 这条 CDP 会话可能已经废了。只靠 watchTick 兜不住：
+        // retryTimer 挂着的时候 watchTick 每轮都被挡在门外，退避链可以在死会话上空转到底。
+        if (/cdp timeout|cdp socket closed|Target closed|Not attached/i.test(String(e.message || e))) markStale(s);
         state.lastError = String(e.message || e).slice(0, 400);
         out = { ok: false, error: state.lastError };
         if (s.retryAttempt === 0) log("warn", "注入失败(" + lastReason + "): " + state.lastError);
@@ -414,16 +457,24 @@ export function createInjector({
     lastPayload = payload;
     lastReason = reason;
     const s = session;
-    if (!s) return Promise.resolve({ ok: false, reason: "not-connected" });
-    // 记账说「已经应用过」不等于页面里还有东西：Codex 自己重渲染、被 CSP 重载一次、
-    // target 悄悄换了文档，都会让 DOM 变干净而 appliedDoc 还指着旧账。
-    // 那样 flush 的 while 条件立刻不成立，apply 静默返回「无事可做」——
-    // 真机上表现为「宿主活着、CDP 通、接口回 ok，但页面是裸的」。
-    // 显式 apply 是人按按钮或接口触发，必须真的推一轮：先把账清成「页面是空的」。
-    s.appliedDoc = null;
-    s.readyDoc = null;
-    s.panelSource = null;
-    state.lastAppliedAt = 0;
+    if (!s) {
+      // 用户主动触发设置/应用时立即尝试重连，不干等退避计时
+      if (!stopped && !connecting) {
+        reconnectAttempt = 0;
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+        tryConnect();
+      }
+      return Promise.resolve({ ok: false, reason: "not-connected" });
+    }
+    // 只有显式手动重推（event:apply）或文档尚未应用时才清空 readyDoc / panelSource；
+    // 常规滑块/设置变动直接复用已就绪文档与面板，避免每次拖动都重复探测 CSP 并重 eval 85KB panel.js。
+    if (reason === "event:apply" || s.appliedDoc !== s.doc) {
+      s.appliedDoc = null;
+      s.readyDoc = null;
+      s.panelSource = null;
+      state.lastAppliedAt = 0;
+    }
     return flush(s);
   }
 
@@ -433,11 +484,8 @@ export function createInjector({
     if (!s || !isCurrent(s)) return { ok: false };
     try {
       const out = await s.cdp.eval(inMain("window.__CWE?.unmount() || {ok:true,absent:true}"), { timeoutMs: 3000 });
-      if (state.visibilityForced) {
-        await s.cdp.send("Emulation.setFocusEmulationEnabled", { enabled: false }, 3000).catch(() => {});
-        state.visibilityForced = false;
-        s.videoDoc = null;
-      }
+      state.visibilityForced = false;
+      s.videoDoc = null;
       if (session === s) {
         s.panelSource = null;
         state.lastAppliedAt = 0;
@@ -476,7 +524,7 @@ export function createInjector({
 
   async function start() {
     stopped = false;
-    if (!watchTimer) watchTimer = setInterval(() => { watchTick().catch(() => {}); }, 10000);
+    if (!watchTimer) watchTimer = setInterval(() => { watchTick().catch(() => {}); }, watchIntervalMs);
     await tryConnect();
     return { ...state };
   }

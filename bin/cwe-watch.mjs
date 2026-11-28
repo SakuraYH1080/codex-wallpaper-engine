@@ -1,56 +1,65 @@
 #!/usr/bin/env node
 /**
- * bin/cwe-watch.mjs —— 让「点 Dock 图标启动 Codex」也自动带上调试端口。
+ * bin/cwe-watch.mjs —— 轻量单进程看门人 + 按需托管宿主守护
  *
- * 为什么需要一个看门人：
- *   Codex 是 Electron 应用，调试端口只能从命令行传 --remote-debugging-port。
- *   Dock、Spotlight、最近项目都无法附加参数；app.asar 里也没有任何开关能开它
- *   （实测 grep remote-debugging 零命中）。改包内二进制会破坏 OpenAI 的签名与公证，
- *   Sparkle 更新还会把它全部还原。
- *   Dock 启动后，只在刚发现进程时尝试一次平滑退出，再用同一份应用带端口启动。
- *
- * 三条纪律：
- *   1. 只换「新起的」进程（etime <= LAUNCH_WINDOW_SEC）。已经跑了一会儿的实例
- *      直接动它就是丢用户正在写的东西 —— 那种情况只记日志，等用户自己重启。
- *   2. cweAutoRelaunch === false 时只观察不动作（给人一个纯看守的选择）。
- *   3. 顺带看守宿主守护进程：每 HOST_PROBE_MS 探一次 /status，挂了就拉起来。
- *      但拉之前先确认调试端点还活着 —— Codex 没端口时，宿主起来也连不上主窗口，
- *      只会「起→连不上→退」，历史上 watch.log 里那 8 条连拉就是这么来的。
+ * 相比旧版的核心改进：
+ *   1. 单进程合并：不再额外 fork/detach 第二个 Node 守护进程；仅在 Codex 带调试端口
+ *      运行时在进程内按需托管宿主（startDaemon），Codex 退出后自动关闭 HTTP 与 CDP，
+ *      全程最多只占 1 个 Node 进程，且通过 watch.lock + daemon.lock 保证严格单实例。
+ *   2. 零 fork 快路径：优先通过 Chromium SingletonLock（readlinkSync）+ fs.watch +
+ *      process.kill(pid, 0) 感知 Codex 启停，取代旧版每 500ms 全机 fork /bin/ps
+ *      （每小时 7200 次子进程）与 osascript System Events 轮询。
+ *   3. 保护 GPT Work 模式 / Computer Use / 后台会话：
+ *      · 彻底移除「主窗口不在就杀掉稳定运行中的 Codex」逻辑，不再误杀 Work 模式、
+ *        独立浮窗、最小化或 Cmd+W 后仍在后台跑任务的 Codex；
+ *      · 重启 Codex 时先用 lstatSync 清理死进程遗留的悬空 SingletonLock，再走 macOS
+ *        LaunchServices（/usr/bin/open -a <bundle> --args ...），保留应用自身的 TCC
+ *        权限归属（屏幕录制 / 辅助功能 / 自动化 / Work with Apps）、Interactive QoS
+ *        与完整用户环境，避免继承 LaunchAgent 的 Background 降频与精简 PATH。
  *
  * 日志：~/.codex-wallpaper-engine/watch.log
- * 装成开机常驻：node bin/cwe.mjs autostart on
+ * 开机自启：node bin/cwe.mjs autostart on
  */
 
-import { existsSync, readFileSync, appendFileSync, writeFileSync } from "node:fs";
-import { spawn, execFileSync } from "node:child_process";
+import { existsSync, readFileSync, appendFileSync, writeFileSync, statSync, watch as fsWatch } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { fileURLToPath } from "node:url";
 import { findAppBinary } from "../src/host/app-path.mjs";
+import { startDaemon, readRuntime } from "../src/host/daemon.mjs";
+import { pickCdpPort } from "../src/host/port-pick.mjs";
+import {
+  acquireLock,
+  clearStaleSingleton,
+  candidateSingletonDirs,
+  isPidAlive,
+  launchCodexApp,
+  pidStat,
+  readSingletonInfo,
+} from "../src/host/lock.mjs";
 
 const DATA_DIR = process.env.CWE_DATA_DIR || join(homedir(), ".codex-wallpaper-engine");
 const CONFIG_PATH = join(DATA_DIR, "config.json");
-const RUNTIME_PATH = join(DATA_DIR, "runtime.json");
 const WATCH_LOG = join(DATA_DIR, "watch.log");
+const WATCH_LOCK_PATH = join(DATA_DIR, "watch.lock");
 const LOG_MAX = 1024 * 1024;
 
-const TICK_MS = 500;
-const LAUNCH_WINDOW_SEC = 2;
+// 自适应轮询间隔：
+// - Codex 稳定运行时只做零 fork 的 process.kill(pid, 0) 检查，2.5s 一次；
+// - Codex 未运行时依靠 fs.watch + SingletonLock 读软链，1.5s 轻巡，10s 才做一次兜底 ps。
+const IDLE_TICK_MS = 1500;
+const RUNNING_TICK_MS = 2500;
+const FALLBACK_PS_MS = 10000;
+const APP_CACHE_MS = 60000;
+const LAUNCH_WINDOW_SEC = 5;
 const SWAP_COOLDOWN_MS = 15000;
 const HOST_PROBE_MS = 8000;
-const HOST_START_COOLDOWN_MS = 15000;
+const HOST_START_COOLDOWN_MS = 12000;
+const HOST_IDLE_CLOSE_MS = 20000;
 const NO_CDP_NOTE_MS = 60000;
 const GRACEFUL_QUIT_MS = 8000;
-const LAUNCH_WINDOW_WAIT_MS = 9000;
-const REOPEN_WAIT_MS = 6000;
-const NO_WINDOW_STRIKES = 3;
-const NO_WINDOW_RECOVER_COOLDOWN_MS = 60000;
-const WINDOW_PROBE_MS = 5000;
+const LAUNCH_WINDOW_WAIT_MS = 25000;
 
-const CWE_BIN = fileURLToPath(new URL("./cwe.mjs", import.meta.url));
-
-// 本地时间，和 cwe.log 对齐。以前用 toISOString()（UTC），watch.log 比 cwe.log 慢 8 小时，
-// 对照两份日志时几乎每次都要重新换算一遍。
 const pad2 = (n) => String(n).padStart(2, "0");
 const stamp = () => {
   const d = new Date();
@@ -64,212 +73,191 @@ function rotate() {
     const buf = readFileSync(WATCH_LOG);
     if (buf.length <= LOG_MAX) return;
     writeFileSync(WATCH_LOG, buf.subarray(buf.length - Math.floor(LOG_MAX / 2)));
-  } catch (e) { /* 日志转不动也不该让看守死掉 */ }
+  } catch {}
 }
 
 function log(msg) {
   const line = "[" + stamp() + "] " + msg;
-  try { appendFileSync(WATCH_LOG, line + "\n", "utf8"); } catch (e) {}
+  try { appendFileSync(WATCH_LOG, line + "\n", "utf8"); } catch {}
   if (process.stdout.isTTY) process.stdout.write(line + "\n");
 }
 
+// ---- 配置与可执行文件缓存（按 mtime / TTL，不再每拍重读） ----
+
+let cfgCache = { mtimeMs: -1, value: {} };
 function readConfig() {
   try {
+    const st = statSync(CONFIG_PATH);
+    if (st.mtimeMs === cfgCache.mtimeMs) return cfgCache.value;
     const j = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
-    return j && typeof j === "object" ? j : {};
-  } catch (e) { return {}; }
+    const val = j && typeof j === "object" ? j : {};
+    cfgCache = { mtimeMs: st.mtimeMs, value: val };
+    return val;
+  } catch {
+    return cfgCache.value || {};
+  }
 }
 
-function readRuntime() {
-  try {
-    const j = JSON.parse(readFileSync(RUNTIME_PATH, "utf8"));
-    return j && j.port ? j : null;
-  } catch (e) { return null; }
+let appCache = { at: 0, value: null };
+function getAppBinary() {
+  const now = Date.now();
+  if (appCache.value && now - appCache.at < APP_CACHE_MS) return appCache.value;
+  appCache = { at: now, value: findAppBinary() };
+  return appCache.value;
 }
 
 /** ps 的 etime 形如 12 / 1:02 / 1:02:03 / 2-01:02:03，统一化成秒。 */
 function etimeToSec(s) {
   if (!s) return null;
   let days = 0;
-  let rest = s;
+  let rest = String(s).trim();
   const dash = rest.indexOf("-");
   if (dash >= 0) { days = Number(rest.slice(0, dash)) || 0; rest = rest.slice(dash + 1); }
   const parts = rest.split(":").map((x) => Number(x) || 0);
-  let sec = 0;
-  if (parts.length === 3) sec = parts[0] * 3600 + parts[1] * 60 + parts[2];
-  else if (parts.length === 2) sec = parts[0] * 60 + parts[1];
-  else if (parts.length === 1) sec = parts[0];
-  return days * 86400 + sec;
+  if (parts.length === 3) return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return days * 86400 + parts[0] * 60 + parts[1];
+  if (parts.length === 1) return days * 86400 + parts[0];
+  return null;
 }
 
-/**
- * 找出 Codex 的主进程（不含 --type= 的渲染/GPU/工具子进程）。
- * 返回 [{pid, etime, hasPort}] —— 通常 0 个或 1 个。
- */
-function listMainProcesses(binary) {
+function parseMainCmd(cmd, binary) {
+  if (!cmd) return null;
+  if (cmd !== binary && !cmd.startsWith(binary + " ")) return null;
+  if (cmd.indexOf("--type=") >= 0) return null;
+  const mPort = /--remote-debugging-port=(\d+)/.exec(cmd);
+  return { hasPort: !!mPort, port: mPort ? Number(mPort[1]) : 0 };
+}
+
+/** 全机扫描兜底（仅在 SingletonLock 未命中且到达低频间隔时调用）。 */
+function scanMainProcesses(binary) {
   let out = "";
   try {
-    out = execFileSync("/bin/ps", ["-Ao", "pid=,etime=,command="], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
-  } catch (e) { return []; }
+    out = execFileSync("/bin/ps", ["-Ao", "pid=,etime=,command="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: 3000,
+    });
+  } catch {
+    return [];
+  }
   const rows = [];
   for (const line of out.split("\n")) {
     const t = line.trim();
     if (!t) continue;
-    const m = t.match(/^(\d+)\s+(\S+)\s+(.*)$/);
+    const m = /^(\d+)\s+(\S+)\s+(.*)$/.exec(t);
     if (!m) continue;
-    const pid = Number(m[1]);
-    const etime = m[2];
-    const cmd = m[3];
-    if (cmd !== binary && !cmd.startsWith(binary + " ")) continue;
-    if (cmd.indexOf("--type=") >= 0) continue;
-    rows.push({ pid: pid, etime: etime, hasPort: cmd.indexOf("--remote-debugging-port=") >= 0 });
+    const parsed = parseMainCmd(m[3], binary);
+    if (!parsed) continue;
+    rows.push({ pid: Number(m[1]), etime: m[2], hasPort: parsed.hasPort, port: parsed.port });
   }
   return rows;
+}
+
+/**
+ * 零 fork 优先探测 Codex 主进程：
+ *   1. 若已追踪的 PID 仍活着 → 直接复用（0 次子进程调用）；
+ *   2. 读 Chromium SingletonLock 软链获取 PID → 只在发现新 PID 时查单进程 ps -p；
+ *   3. 否则每 FALLBACK_PS_MS 才做一次全机 ps 兜底。
+ */
+let tracked = null; // { pid, hasPort, port, etimeSec, seenAt }
+let lastFullScanAt = 0;
+
+function detectMainProcess(app, { forceScan = false } = {}) {
+  if (!app?.bin) return null;
+
+  if (!forceScan && tracked && isPidAlive(tracked.pid)) {
+    return tracked;
+  }
+  if (tracked && !isPidAlive(tracked.pid)) {
+    log("info 监测到 Codex pid=" + tracked.pid + " 已退出");
+    tracked = null;
+  }
+
+  // 快路径：从 SingletonLock 软链直取 PID（悬空软链由 lstatSync/readlinkSync 直接读取）
+  const sInfo = readSingletonInfo(app.bundle);
+  if (sInfo && sInfo.pid > 0 && sInfo.alive) {
+    const st = pidStat(sInfo.pid);
+    const parsed = st ? parseMainCmd(st.command, app.bin) : null;
+    if (st && parsed) {
+      tracked = {
+        pid: st.pid,
+        etime: st.etime,
+        etimeSec: etimeToSec(st.etime),
+        hasPort: parsed.hasPort,
+        port: parsed.port,
+        seenAt: Date.now(),
+      };
+      return tracked;
+    }
+  }
+
+  const now = Date.now();
+  if (!forceScan && now - lastFullScanAt < FALLBACK_PS_MS) return null;
+  lastFullScanAt = now;
+
+  const rows = scanMainProcesses(app.bin);
+  if (!rows.length) return null;
+  const pick = rows.find((r) => r.hasPort) || rows[0];
+  tracked = {
+    pid: pick.pid,
+    etime: pick.etime,
+    etimeSec: etimeToSec(pick.etime),
+    hasPort: pick.hasPort,
+    port: pick.port,
+    seenAt: now,
+  };
+  return tracked;
 }
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 async function quitAndWait(pid, timeoutMs) {
-  try { process.kill(pid, "SIGTERM"); } catch (e) { return false; }
+  try { process.kill(pid, "SIGTERM"); } catch { return !isPidAlive(pid); }
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try { process.kill(pid, 0); } catch (e) { return true; }
+    if (!isPidAlive(pid)) return true;
     await sleep(100);
   }
-  return false;
+  return !isPidAlive(pid);
 }
 
-function openWithPort(app, port) {
-  try {
-    const child = spawn("/usr/bin/open", ["-na", app.bundle, "--args", "--remote-debugging-port=" + String(port)], {
-      stdio: "ignore",
-    });
-    return new Promise((resolve) => {
-      child.once("error", (error) => { log("error 无法重启 Codex: " + error.message); resolve(false); });
-      child.once("exit", (code) => resolve(code === 0));
-    });
-  } catch (e) {
-    log("error 无法重启 Codex: " + (e && e.message || e));
-    return false;
-  }
-}
-
-/**
- * 换端口之后必须验「窗口真的出来了」。
- * 2026-11-18 的故障就是：/usr/bin/open -na 只把进程拉起来，窗口没跟着回来，
- * 于是 CDP 在、进程在、/json/list 却是空的 —— 用户看到的是「Codex 打不开」。
- */
-async function pageCount(port) {
-  try {
-    const res = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: AbortSignal.timeout(1500) });
-    if (!res.ok) return -1;
-    const list = await res.json();
-    if (!Array.isArray(list)) return -1;
-    return list.filter((t) => t && t.type === "page").length;
-  } catch (e) { return -1; }
-}
-
-/**
- * 是不是主窗口这一页 —— 和 src/host/cdp.mjs 的 isMainUrl 同一套判据。
- * 光看前缀会漏掉一件事：app://-/index.html?initialRoute=%2Favatar-overlay 也以前缀开头，
- * 但那是头像浮层，不是用户那扇窗。只数前缀，浮层还活着就会被当成「窗口还在」。
- */
-function isMainWindowUrl(url) {
-  if (typeof url !== "string" || url.split(/[?#]/, 1)[0] !== "app://-/index.html") return false;
-  let route = "";
-  try { route = new URL(url).searchParams.get("initialRoute") || ""; } catch (e) { return false; }
-  return !/^\/(?:avatar-overlay|detached-window)(?:[/?#]|$)/.test(route);
-}
-
-/** 主窗口页面还在不在。CDP 里没有 app://-/index.html 就等于「用户看得见的那扇窗」丢了。 */
-async function mainWindowPages(port) {
-  try {
-    const res = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: AbortSignal.timeout(1500) });
-    if (!res.ok) return -1;
-    const list = await res.json();
-    if (!Array.isArray(list)) return -1;
-    return list.filter((t) => t && t.type === "page" && isMainWindowUrl(t.url)).length;
-  } catch (e) { return -1; }
-}
-
-/**
- * App 自己报的窗口数。走 System Events —— 直接问 App「count of windows」会报 -1708
- * （ChatGPT 的 AppleScript 字典里没有 window 类），这条路实测能拿到数字。
- * 拿不到（没给辅助功能权限）就返回 -1，调用方必须把 -1 当成「不知道」而不是「没有」。
- */
-function windowCount(bundle) {
+async function gracefulQuit(bundle, pid, timeoutMs) {
   const name = String(bundle || "").split("/").pop().replace(/\.app$/i, "");
-  if (!name) return -1;
-  try {
-    const out = execFileSync("/usr/bin/osascript", ["-e", 'tell application "System Events" to tell process "' + name + '" to get count of windows'], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 4000,
-    });
-    const n = Number(String(out).trim());
-    return Number.isFinite(n) ? n : -1;
-  } catch (e) { return -1; }
-}
-
-/**
- * 等的是「主窗口」，不是「有页面」。
- * 换端口之后 Codex 常常先起 overlay / detached 这类附属窗口，
- * 只判 pageCount>0 会把「主窗还没回来」当成好了 —— 那正是 11-18 那次留下的状态。
- */
-async function waitForMainWindow(port, timeoutMs) {
+  if (name) {
+    try {
+      execFileSync("/usr/bin/osascript", ["-e", 'tell application "' + name + '" to quit'], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 4000,
+      });
+    } catch {}
+  }
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await mainWindowPages(port) > 0) return true;
-    await sleep(400);
+    if (!isPidAlive(pid)) return true;
+    await sleep(100);
   }
-  return (await mainWindowPages(port)) > 0;
+  return quitAndWait(pid, 2000);
 }
 
-/** 和 cwe launch 同一条路径：直接带参数起二进制。实测这条能出窗口，open -na 有时不出。 */
-function launchBinary(app, port) {
-  try {
-    const child = spawn(app.bin, ["--remote-debugging-port=" + String(port)], { detached: true, stdio: "ignore" });
-    child.once("error", (e) => log("error 直启 Codex 失败: " + (e && e.message || e)));
-    child.unref();
-    return true;
-  } catch (e) {
-    log("error 直启 Codex 失败: " + (e && e.message || e));
-    return false;
-  }
-}
-
-async function hostAlive() {
-  const rt = readRuntime();
-  if (!rt) return false;
-  try {
-    const res = await fetch(rt.url + "/wallpaper-engine/status", { signal: AbortSignal.timeout(1500) });
-    return res.ok;
-  } catch (e) { return false; }
-}
-
-function startHost() {
-  try {
-    const child = spawn(process.execPath, [CWE_BIN, "start", "--detach"], {
-      detached: true, stdio: "ignore",
-    });
-    child.unref();
-    return true;
-  } catch (e) {
-    log("error 无法拉起宿主: " + (e && e.message || e));
-    return false;
-  }
-}
-
-/** 调试端点是否真的在监听 —— 只看 TCP/HTTP，不猜。 */
 async function cdpAlive(port) {
   try {
     const res = await fetch("http://127.0.0.1:" + port + "/json/version", { signal: AbortSignal.timeout(1200) });
     return res.ok;
-  } catch (e) { return false; }
+  } catch { return false; }
 }
 
-/**
- * 久跑的裸实例只能提醒，不能动手 —— 那是用户正在写的会话。
- * 走通知中心，比只写进 watch.log 有用；通知失败也不该让看门人死掉。
- */
+async function externalHostAlive() {
+  const rt = readRuntime();
+  if (!rt || rt.pid === process.pid) return false;
+  if (!isPidAlive(rt.pid)) return false;
+  try {
+    const res = await fetch(rt.url + "/wallpaper-engine/status", { signal: AbortSignal.timeout(1200) });
+    return res.ok;
+  } catch { return false; }
+}
+
 function notify(title, body) {
   try {
     const child = spawn("/usr/bin/osascript", [
@@ -281,175 +269,259 @@ function notify(title, body) {
     child.once("error", () => {});
     child.unref();
     return true;
-  } catch (e) { return false; }
+  } catch { return false; }
 }
 
-/** 让 App 自己走退出流程（会保存窗口与会话），比直接 SIGTERM 温和。 */
-async function gracefulQuit(bundle, pid, timeoutMs) {
-  const name = String(bundle || "").split("/").pop().replace(/\.app$/i, "");
-  if (name) {
-    try {
-      execFileSync("/usr/bin/osascript", ["-e", 'tell application "' + name + '" to quit'], {
-        encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 4000,
-      });
-    } catch (e) { /* 走信号兜底 */ }
-  }
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try { process.kill(pid, 0); } catch (e) { return true; }
-    await sleep(100);
-  }
-  return quitAndWait(pid, 2000);
-}
+// ---- 进程内按需托管宿主（合并成 1 个 Node 进程） ----
 
-let lastSwapAt = 0;
+let hostedDaemon = null;
+let hostedCdpPort = 0;
+let cdpMissingSince = 0;
+let pausedForCodexPid = 0;
 let lastHostStartAt = 0;
 let lastHostProbeAt = 0;
-let lastBareNoteAt = 0;
 let lastNoCdpNoteAt = 0;
+
+async function ensureHostedDaemon(port, codexPid) {
+  if (hostedDaemon) {
+    if (hostedCdpPort !== port) {
+      log("info CDP 端口变化（" + hostedCdpPort + " → " + port + "），重建托管宿主");
+      await stopHostedDaemon("port-changed");
+    } else {
+      return true;
+    }
+  }
+  if (pausedForCodexPid && codexPid && pausedForCodexPid === codexPid) return false;
+  if (await externalHostAlive()) return true;
+
+  const now = Date.now();
+  if (now - lastHostStartAt < HOST_START_COOLDOWN_MS) return false;
+  lastHostStartAt = now;
+
+  try {
+    const d = await startDaemon({
+      port,
+      managedBy: "watch",
+      onShutdown: (reason) => {
+        if (hostedDaemon === d) {
+          hostedDaemon = null;
+          hostedCdpPort = 0;
+        }
+        if (reason === "http-shutdown") {
+          pausedForCodexPid = tracked?.pid || codexPid || -1;
+          log("info 收到手动停止请求，已关闭托管宿主（本轮 Codex 会话内不再自动拉起）");
+        }
+      },
+    });
+    hostedDaemon = d;
+    hostedCdpPort = d.cdpPort || port;
+    cdpMissingSince = 0;
+    log("info 已在进程内启动托管宿主 " + d.url + "（CDP " + hostedCdpPort + "）");
+    return true;
+  } catch (e) {
+    if (e && e.code === "CWE_ALREADY_RUNNING") {
+      log("info 检测到已有外部守护进程 pid=" + (e.owner?.pid || "?") + "，跳过重复启动");
+      return true;
+    }
+    log("warn 进程内启动宿主失败: " + ((e && e.message) || e));
+    return false;
+  }
+}
+
+async function stopHostedDaemon(reason = "codex-idle") {
+  const d = hostedDaemon;
+  if (!d) return;
+  hostedDaemon = null;
+  hostedCdpPort = 0;
+  try {
+    await d.close(reason);
+  } catch (e) {
+    log("warn 关闭托管宿主异常: " + ((e && e.message) || e));
+  }
+}
+
+// ---- 主循环 ----
+
+let lastSwapAt = 0;
+let lastBareNoteAt = 0;
 let notifiedPid = 0;
-let lastWindowProbeAt = 0;
-let noWindowStrikes = 0;
-let lastNoWindowRecoverAt = 0;
-let noWindowNoticedPid = 0;
+let stopping = false;
+let wakeResolve = null;
+
+function wakeNow() {
+  if (wakeResolve) {
+    const r = wakeResolve;
+    wakeResolve = null;
+    r();
+  }
+}
+
+function waitTick(ms) {
+  return new Promise((resolve) => {
+    const t = setTimeout(() => {
+      if (wakeResolve === done) wakeResolve = null;
+      resolve();
+    }, ms);
+    const done = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    wakeResolve = done;
+  });
+}
 
 async function tick() {
   const cfg = readConfig();
-  const port = Number(cfg.cwePort) || 9333;
-  const runtime = readRuntime();
-  const chosenPort = runtime?.cdpPortPreferred === port ? runtime.cdpPort || port : port;
+  const preferredPort = Number(cfg.cwePort) || 9333;
   const autoRelaunch = cfg.cweAutoRelaunch !== false;
-  const app = autoRelaunch ? findAppBinary() : null;
-  const procs = app?.bundle ? listMainProcesses(app.bin) : [];
-  const ported = procs.filter((p) => p.hasPort);
-  const bare = procs.filter((p) => !p.hasPort);
+  const app = getAppBinary();
+  const proc = detectMainProcess(app);
 
-  // ---- 一、让 Codex 带上调试端口 ----
-  if (autoRelaunch && ported.length === 0 && bare.length > 0) {
-    const fresh = bare.filter((p) => {
-      const sec = etimeToSec(p.etime);
-      return sec !== null && sec <= LAUNCH_WINDOW_SEC;
-    });
-    if (fresh.length > 0) {
+  // 如果 Codex 换了新 PID，解除上一次 cwe stop 的暂停标记
+  if (pausedForCodexPid && proc && proc.pid !== pausedForCodexPid) {
+    pausedForCodexPid = 0;
+  }
+  if (pausedForCodexPid && !proc) {
+    pausedForCodexPid = 0;
+  }
+
+  // ---- 一、刚通过 Dock 启动且无调试端口 → 温和退出并用 LaunchServices 带端口重开 ----
+  if (autoRelaunch && app?.bundle && proc && !proc.hasPort) {
+    const ageSec = proc.etimeSec;
+    if (ageSec !== null && ageSec <= LAUNCH_WINDOW_SEC) {
       const now = Date.now();
       if (now - lastSwapAt >= SWAP_COOLDOWN_MS) {
         lastSwapAt = now;
-        const victim = fresh[0];
-        log("info 发现刚启动的 Codex pid=" + victim.pid + "（" + victim.etime + "）没有调试端口，换成带端口的同一份二进制");
-        // 退出必须走 App 自己的流程。以前直接 SIGTERM：进程是干净的，窗口状态却没跟着回来，
-        // 于是出现了「进程在、CDP 在、/json/list 空数组」这种最难查的状态（2026-11-18 那次）。
-        if (await gracefulQuit(app.bundle, victim.pid, GRACEFUL_QUIT_MS)) {
-          if (await openWithPort(app, chosenPort)) log("info 已用 --remote-debugging-port=" + chosenPort + " 重新拉起 Codex");
-          else log("warn Codex 重开失败，可用 cwe launch 启动");
-          // 起来了不算成功，有窗口才算。
-          if (!await waitForMainWindow(chosenPort, LAUNCH_WINDOW_WAIT_MS)) {
-            log("warn open 之后 " + LAUNCH_WINDOW_WAIT_MS + "ms 内主窗口没回来，改用二进制直启补一次");
-            const left = listMainProcesses(app.bin);
-            for (const p of left) { try { process.kill(p.pid, "SIGTERM"); } catch (err) {} }
-            await sleep(1200);
-            launchBinary(app, chosenPort);
-            if (await waitForMainWindow(chosenPort, REOPEN_WAIT_MS)) {
-              log("info 直启成功，主窗口已回来");
+        log("info 发现刚启动的 Codex pid=" + proc.pid + "（" + proc.etime + "）无调试端口，温和退出并通过 LaunchServices 带端口重开");
+        if (await gracefulQuit(app.bundle, proc.pid, GRACEFUL_QUIT_MS)) {
+          tracked = null;
+          const single = clearStaleSingleton(app.bundle);
+          log("info 单例自检: " + single);
+          const pick = await pickCdpPort(preferredPort);
+          const launchPort = pick.port;
+          const launched = launchCodexApp(app, launchPort, { log });
+          if (launched.ok) {
+            log("info 已通过 " + launched.method + " 以 --remote-debugging-port=" + launchPort + " 启动 Codex");
+            // 等待新进程与 CDP 就绪（仅在本次重开后等待，不干涉已稳定运行的会话）
+            const deadline = Date.now() + LAUNCH_WINDOW_WAIT_MS;
+            let ready = false;
+            while (!stopping && Date.now() < deadline) {
+              if (await cdpAlive(launchPort)) { ready = true; break; }
+              await sleep(500);
+            }
+            if (ready) {
+              log("info 新实例 CDP 端口 " + launchPort + " 已就绪");
+              detectMainProcess(app, { forceScan: true });
             } else {
-              log("error 换了两种起法都没有主窗口，等用户手动开一次 Codex");
-              notify("壁纸引擎：Codex 没起来", "自动重开没成功，请手动点一次 Codex。");
+              log("warn " + Math.round(LAUNCH_WINDOW_WAIT_MS / 1000) + "s 内未检测到新实例 CDP 端口 " + launchPort + "，保留进程继续观察");
             }
           } else {
-            log("info 主窗口已回来（页面 " + await pageCount(chosenPort) + " 个）");
+            log("warn Codex 重开失败，可手动运行 cwe launch");
           }
         } else {
-          log("warn Codex 未在 " + Math.round(GRACEFUL_QUIT_MS / 1000) + " 秒内退出，保留现有进程");
+          log("warn Codex 未在 " + Math.round(GRACEFUL_QUIT_MS / 1000) + "s 内退出，保留现有进程");
         }
       }
     } else if (Date.now() - lastBareNoteAt > 60000) {
       lastBareNoteAt = Date.now();
-      const victim = bare[0];
-      log("warn Codex 已在运行但没带调试端口（pid=" + victim.pid + " 已跑 " + victim.etime + "，超过 " + LAUNCH_WINDOW_SEC + " 秒不再自动重启，避免丢内容）。重启一次 Codex 就好。");
-      // 只对同一个 pid 提醒一次：用户看得见才算提醒，看得见的渠道是通知中心而不是日志。
-      if (notifiedPid !== victim.pid) {
-        notifiedPid = victim.pid;
-        notify("壁纸引擎：Codex 没带调试端口", "退出 Codex 再点 Dock 重开一次就有壁纸；不想手动，就装上开机自启。");
+      log("warn Codex 已在运行但未带调试端口（pid=" + proc.pid + " 已跑 " + proc.etime + "，为保护当前会话/Work 任务不自动重启）。");
+      if (notifiedPid !== proc.pid) {
+        notifiedPid = proc.pid;
+        notify("壁纸引擎：Codex 未带调试端口", "如需壁纸，请退出后重新点 Dock 启动 Codex。");
       }
     }
   }
 
-  // ---- 二、窗口健康：进程在、端口在，但主窗口没了 ----
-  // 这种状态下用户看到的就是「Codex 打不开」：点 Dock 没反应，切过去是空的。
-  // 判据用 CDP 的结构信息（有没有 app://-/index.html 这个主窗口 page），不用截图，
-  // 也不依赖 AppleScript —— 后者在 ChatGPT.app 上时灵时不灵。
-  // 只重启一次、带冷却；所有探针都「不知道」时什么都不做，宁可不救也不误杀。
-  const wnow = Date.now();
-  if (autoRelaunch && ported.length > 0 && wnow - lastWindowProbeAt >= WINDOW_PROBE_MS) {
-    lastWindowProbeAt = wnow;
-    const main = ported[0];
-    const sec = etimeToSec(main.etime);
-    const settled = sec !== null && sec > LAUNCH_WINDOW_SEC;
-    if (settled) {
-      const mains = await mainWindowPages(chosenPort);
-      const wins = mains >= 0 ? -1 : windowCount(app.bundle);
-      const lost = mains === 0 || wins === 0;
-      if (lost) {
-        noWindowStrikes += 1;
-        if (noWindowNoticedPid !== main.pid) {
-          noWindowNoticedPid = main.pid;
-          log("warn Codex pid=" + main.pid + " 在跑但没有主窗口（没有 app://-/index.html；第 " + noWindowStrikes + " 次）");
-        }
-        if (noWindowStrikes >= NO_WINDOW_STRIKES && wnow - lastNoWindowRecoverAt >= NO_WINDOW_RECOVER_COOLDOWN_MS) {
-          lastNoWindowRecoverAt = wnow;
-          noWindowStrikes = 0;
-          log("warn 连续 " + NO_WINDOW_STRIKES + " 次没有主窗口，重开一次 Codex 把窗口拿回来");
-          if (await gracefulQuit(app.bundle, main.pid, GRACEFUL_QUIT_MS)) {
-            launchBinary(app, chosenPort);
-            if (await waitForMainWindow(chosenPort, REOPEN_WAIT_MS)) {
-              log("info 窗口已恢复（页面 " + await pageCount(chosenPort) + " 个）");
-            } else {
-              log("error 重开后仍然没有窗口，等用户手动开一次 Codex");
-              notify("壁纸引擎：Codex 窗口没起来", "自动重开没成功，请手动点一次 Codex。");
-            }
-          } else {
-            log("warn Codex 没在 " + Math.round(GRACEFUL_QUIT_MS / 1000) + " 秒内退出，这次不动它");
-          }
-        }
-      } else if (noWindowStrikes > 0) {
-        noWindowStrikes = 0;
-        noWindowNoticedPid = 0;
-        log("info 主窗口回来了（主窗口 page " + mains + " 个），窗口计数清零");
-      }
-    }
-  }
-
-  // ---- 三、看守宿主 ----
-  // 这里的顺序不能反：宿主是「连上 CDP 主窗口」才有意义的东西。
-  // Codex 没端口时先拉宿主，等于每 8 秒制造一次「起来→连不上→退出」的空转
-  // （历史 watch.log 里那 8 条连拉就是这么来的）。所以先问 CDP 在不在。
+  // ---- 二、按需托管宿主守护（有 CDP 才运行，无 CDP 自动释放） ----
+  const activePort = (proc && proc.hasPort && proc.port) ? proc.port : preferredPort;
   const now = Date.now();
-  if (now - lastHostProbeAt >= HOST_PROBE_MS) {
+  if (now - lastHostProbeAt >= HOST_PROBE_MS || (proc?.hasPort && !hostedDaemon)) {
     lastHostProbeAt = now;
-    if (now - lastHostStartAt >= HOST_START_COOLDOWN_MS && !await hostAlive()) {
-      if (!await cdpAlive(chosenPort)) {
-        if (now - lastNoCdpNoteAt > NO_CDP_NOTE_MS) {
-          lastNoCdpNoteAt = now;
-          log("info 调试端口 " + chosenPort + " 上没有端点，宿主起来了也连不上主窗口，先不拉（等 Codex 带上端口）");
+    const hasCdp = await cdpAlive(activePort);
+    if (hasCdp) {
+      cdpMissingSince = 0;
+      await ensureHostedDaemon(activePort, proc?.pid || 0);
+    } else {
+      if (hostedDaemon) {
+        if (!cdpMissingSince) cdpMissingSince = now;
+        if (now - cdpMissingSince >= HOST_IDLE_CLOSE_MS) {
+          log("info 调试端口 " + activePort + " 已关闭超过 " + Math.round(HOST_IDLE_CLOSE_MS / 1000) + "s，自动关闭托管宿主释放资源");
+          await stopHostedDaemon("codex-closed");
+          cdpMissingSince = 0;
         }
-      } else {
-        lastHostStartAt = now;
-        log("info 宿主没响应，拉起一个：cwe start --detach");
-        startHost();
+      } else if (proc?.hasPort && now - lastNoCdpNoteAt > NO_CDP_NOTE_MS) {
+        lastNoCdpNoteAt = now;
+        log("info 等待 Codex 调试端口 " + activePort + " 就绪");
       }
     }
   }
+
+  return proc ? RUNNING_TICK_MS : IDLE_TICK_MS;
+}
+
+/** 监听 Application Support 目录，Codex 写入 SingletonLock 时零延迟唤醒。 */
+function startSingletonWatchers(app) {
+  const watchers = [];
+  if (!app?.bundle) return watchers;
+  for (const dir of candidateSingletonDirs(app.bundle)) {
+    if (!existsSync(dir)) continue;
+    try {
+      const w = fsWatch(dir, (ev, filename) => {
+        if (!filename || String(filename).startsWith("Singleton")) {
+          wakeNow();
+        }
+      });
+      w.on("error", () => {});
+      watchers.push(w);
+    } catch {}
+  }
+  return watchers;
 }
 
 async function main() {
   if (process.platform !== "darwin") {
-    log("warn 本看守只为 macOS 的 Codex 设计（Dock 启动无法附加参数），当前平台 " + process.platform + "，退出");
+    log("warn 本看守只为 macOS 的 Codex 设计，当前平台 " + process.platform + "，退出");
     return;
   }
+
+  const lock = acquireLock(WATCH_LOCK_PATH, { role: "watch", script: "cwe-watch.mjs" });
+  if (!lock.acquired) {
+    log("info 已有看门人在运行 pid=" + (lock.owner?.pid || "?") + "，本实例退出");
+    return;
+  }
+
   rotate();
-  log("info 看门人启动 pid=" + process.pid + "，轮询 " + TICK_MS + "ms");
-  for (;;) {
-    try { await tick(); } catch (e) { log("error tick: " + (e && e.message || e)); }
-    await sleep(TICK_MS);
+  log("info 看门人启动 pid=" + process.pid + "（单进程按需托管模式）");
+
+  const watchers = startSingletonWatchers(getAppBinary());
+
+  const shutdown = async (sig) => {
+    if (stopping) return;
+    stopping = true;
+    log("info 收到 " + sig + "，正在退出看门人…");
+    wakeNow();
+    for (const w of watchers) { try { w.close(); } catch {} }
+    await stopHostedDaemon("watch-" + sig);
+    lock.release();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGUSR1", () => {
+    pausedForCodexPid = tracked?.pid || -1;
+    stopHostedDaemon("sigusr1").catch(() => {});
+  });
+  process.once("exit", () => { try { lock.release(); } catch {} });
+
+  while (!stopping) {
+    let nextMs = IDLE_TICK_MS;
+    try {
+      nextMs = await tick();
+    } catch (e) {
+      log("error tick: " + ((e && e.message) || e));
+    }
+    if (stopping) break;
+    await waitTick(nextMs);
   }
 }
 

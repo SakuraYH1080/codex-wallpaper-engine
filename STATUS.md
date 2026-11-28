@@ -1,18 +1,246 @@
-# STATUS · codex-wallpaper-engine（2026-11-17 17:05 落盘）
+# STATUS · codex-wallpaper-engine（2026-11-28 落盘）
 
 ## 当前版本
-- 已开源：<https://github.com/SakuraYH1080/codex-wallpaper-engine>（MIT，2026-11-18 发布）
-- src/inject/panel.js  VERSION 0.17.8 / FP native-21-no-note（开关点击已接线；开玻璃自动补值；已移除行内说明文字）
-- src/inject/runtime.js  VERSION 0.8.4（unmount 先调 panel.destroy；会话列表玻璃四旋钮）
-- src/host/injector.mjs  自愈重试（scheduleRetry + watchTick）
-- package.json 与 .codex-plugin/plugin.json 均 0.10.4
-- src/host/settings-schema.mjs DEFAULTS 与 src/host/presets.mjs 内置预设已按「窄栏 blur 上限」重标定
-- 运行态：宿主 http://127.0.0.1:51745（**端口会随每次 stop/start 变，别写死**），CDP 9333，pid 69643
-- runtime.json：{"port": 51745, "url": "http://127.0.0.1:51745", "cdpPort": 9333, "cdpPortPreferred": 9333, "cdpPortState": "cdp", "pid": 69643, "startedAt": 1794983269599, "version": "0.10.4", "prefix": "/wallpaper-engine", "panel": "http://127.0.0.1:51745/wallpaper-engine/panel"}
+- 已开源：<https://github.com/SakuraYH1080/codex-wallpaper-engine>（MIT）
+- `package.json` 与 `.codex-plugin/plugin.json` 均 **0.11.0**
+- `src/inject/runtime.js` **0.8.10**（隐藏自动暂停视频与 rAF、fxTrail 按时间老化停转、去冗余 `blur(0px)` / `scale(1)` 提升 Retina 锐度）
+- `src/inject/panel.js` **0.17.9 / native-22-perf**（去永久 1.5s `entrySweep` 轮询，侧栏 `MutationObserver` 80ms 合并防抖）
+- `bin/cwe-watch.mjs` + `src/host/lock.mjs`：单进程按需托管宿主 + 原子文件锁 + 零 fork `SingletonLock` 监听 + macOS LaunchServices 启动（保护 GPT Work 模式 / TCC 权限）
 
-### 侧栏现在这组值（真机定稿，别随手改回大 blur）
-`sidebarAlpha 0 / sidebarBlur 0 / conversationSidebarAlpha 14 / conversationSidebarBlur 4 / conversationSidebarTint #0c1219 / conversationSidebarSaturate 114 / conversationSidebarBrightness 108 / conversationSidebarEdge true / cweUiAlpha 0.03 / cweUiAlphaMain 0.18 / settingsWindowTransparency 0 / settingsWindowBlur 3`（2026-11-18 14:34 实测 config.json；此前定稿的 22/14/26/16/180/0.30/0.24 已由用户在面板里改成这一版更薄的）
-实测：`nav` = `rgba(255,255,255,0.22)` + `blur(14px) saturate(1.4)`；会话列表 = `color(srgb .094 .094 .094 / 0.44)` + `blur(16px) saturate(1.25)`；主内容面暗底 over ≈ 0.079（`(0.30-0.24)/(1-0.24)`），壁纸透亮、字读得清。
+## 2026-11-28 · 0.11.0：单进程治理、GPT Work 模式兼容与全面性能优化
+
+### 解决的问题
+1. **多余进程与孤儿进程**：
+   - `bin/cwe-watch.mjs` 改为进程内按需托管 `startDaemon({ managedBy: "watch" })`（有 CDP 才启动，Codex 退出 20s 后自动关闭释放资源），全链路从 2–5 个常驻 Node 进程收敛为 **1 个**。
+   - 新增 `src/host/lock.mjs` 原子锁（`daemon.lock` / `watch.lock`），覆盖 CLI、看门人、MCP 全部启动入口；`cwe stop` 经 `POST /wallpaper-engine/shutdown` 温和停止托管宿主并清扫历史孤儿进程。
+   - `cwe-watch.mjs` 改用 `fs.watch` + `readlinkSync(SingletonLock)` + `process.kill(pid, 0)` 零 fork 快路径，取代原每 500ms 全机 `/bin/ps` 风暴（每小时 7200 次子进程）。
+   - `mcp/server.mjs` 监听 `stdin` 关闭与 `EPIPE` 即刻退出；无 CDP 时 `wallpaper_status` 不再拉起多余守护。
+2. **监听期间导致 GPT Work 模式无法使用**：
+   - macOS 下统一经 LaunchServices（`/usr/bin/open -a <bundle> --args --remote-debugging-port=...`）启动 Codex，不再从 `Background` LaunchAgent 直接 `spawn` 内层二进制，保留应用自身 TCC Responsible Process（屏幕录制 / 辅助功能 / 自动化 / Computer Use / Work with Apps）、Interactive QoS 与完整环境。
+   - 修复 `clearStaleSingleton` 用 `existsSync()` 检测悬空软链恒返回 `false` 的 bug，改为 `lstatSync()`。
+   - 移除「主窗口为 0 就强制重启稳定运行中 Codex」的误杀逻辑与 `osascript System Events` 后台轮询。
+   - `src/host/injector.mjs` 移除永久 `Emulation.setFocusEmulationEnabled({ enabled: true })` 焦点伪造；`Page.reload` 限制为每个 `target.id` 至多一次；`src/host/cdp.mjs` 排除 Work / Computer Use / 浮层等副窗 `initialRoute`。
+3. **通信、能耗与画质优化**：
+   - `injector.mjs` 断线指数退避（600ms → 10s）、`watchTick` 合并单次 RPC、常规改参不再重跑 CSP 探测与重 eval 85KB `panel.js`；`port-pick.mjs` 首选快路径 + 并行探测。
+   - `runtime.js` 隐藏自动暂停视频与 rAF、修复 `fxTrail` 永久 60fps 空转、去掉无模糊时的 `blur(0px)` 与空 `scale(1)` 提升 Retina 清晰度。
+   - `media.mjs` 断连销毁读流防 FD 泄漏、`inventory.mjs` 回收已删壁纸 token、`pack.mjs` 与 `.gitignore` 忽略 `*.bak.*`。
+
+### 回归验证
+- 新增 `tools/test-process-hygiene.mjs` 并接入 `npm test`（`test:hygiene`）。
+- `npm test` 全部 7 项通过；`npm run test:renderer` 无头 Chrome 7 项全绿；本机 Codex 26.1120.50957 真机 LaunchServices 启动与单进程托管验证通过。
+
+---
+
+## 历史记录（0.10.x）
+
+## 2026-11-23 13:03 · 「插件没有启动」—— 宿主 CDP 会话僵死不会重连（包 0.10.9）
+
+### 症状
+用户报「现在插件没有启动，你修复一下」。页面里 `window.__CWE` 在、`#cwe-style` 也在（styleLen 14982），
+但壁纸样式像是旧的/不生效；`cwe.log` 尾部一直刷
+`注入未完成(inject)，12.0s 后重试（第 5 次）` / `warn 主窗口暂未注入: host-unreachable` / `cdp timeout: Runtime.evaluate`。
+宿主进程活着、`/status` 正常，所以看门人不会重启它 —— 于是一直空转到手动干预。
+
+### 根因（代码级）
+Codex 换代（旧 pid 62132 被杀、新 pid 起来）后，宿主手里那条 CDP 会话附着的 target 已经消失，
+但 WebSocket 没有触发 `close`。`src/host/injector.mjs` 的 `watchTick()` 里：
+
+```js
+let origin = null;
+try { origin = await s.cdp.eval(inMain("performance.timeOrigin"), { timeoutMs: 3000 }); }
+catch { return; }            // ← 只 return，不重连
+```
+
+eval 每次只会超时；catch 里直接 return ⇒ `session` 永远指着死会话。
+对照：`ws` 的 `close` 监听分支会 `session = null` + `scheduleReconnect()`，但它只在真正的 close 时触发。
+
+### 改法（src/host/injector.mjs）
+1. 新增 `const STALE_TICKS = 3;`（带 8 行注释说明事故）
+2. `dropStaleSession(s, why)`：log warn「CDP 会话已失效（…），丢掉重连」→ clearRetry → `session = null` →
+   `state.targetUrl = null` → `state.lastAppliedAt = 0` → `state.lastError = why` → `s.cdp.close()` → pushState → scheduleReconnect
+3. `markStale(s)`：`s.staleTicks = (s.staleTicks || 0) + 1;` 到 `STALE_TICKS` 就 `dropStaleSession`
+4. `watchTick()` 两处 eval 的 catch 都改成 `markStale(s); return;`；成功则 `s.staleTicks = 0`
+5. `sync(s)` 的 catch 里补 `if (/cdp timeout|cdp socket closed|Target closed|Not attached/i.test(...)) markStale(s);`
+6. `createInjector` 新增选项 `watchIntervalMs = 10000`（生产 10s；回归测试调小到几百毫秒，否则这条路径单纯等待就要 30 秒以上）
+
+### 回归
+- 新增 `tools/test-stale-session.mjs`：自建 stub CDP 端点（node:http + 手写 WebSocket 握手），
+  `watchIntervalMs: 120` → 注入成功 → 让端点对所有 `Runtime.evaluate` 回 `{error:{message:"cdp timeout: …"}}` →
+  断言 `state.targetUrl === null` 且日志含「CDP 会话已失效」→ 端点恢复响应 → 断言自动重连并重新注入
+- `package.json` 新增 `test:stale`，并把 `test` 串上它
+- 结果：`✓ 僵死会话被丢弃并自动重连（stub 端点，watchIntervalMs=120）/ connects=2 quietErrors=3 evaluated=9`
+- `npm test` 全绿（ROTATION_TEST_PASS + ok1..ok6）；`node tools/test-renderer.mjs` 7 项全 ✓
+
+### 验证（真机）
+`node bin/cwe.mjs stop` + `start --detach` → 新宿主 pid 7215 / port 53286 →
+`已连上 Codex 主窗口` → 探针 `{hasCWE:true, version:"0.8.8", styleLen:15053}` → 壁纸与玻璃全部回来。
+
+### 教训
+- 「进程活着」和「CDP 会话活着」是两件事。WebSocket 不 close 不代表 target 还在。
+- 看门人只看宿主 `/status`，宿主内部会话僵死它看不见 —— 所以这类病必须由宿主自己发现。
+
+## 2026-11-22 11:48 · 「Codex 又打不开了」—— 看门人误杀冷启动中的主窗口（包 0.10.8）
+
+### 症状
+用户报「现在本机 codex 又打不开了，你解决一下」。现场：Codex 主进程在（pid 反复变：57319 → 57801 → 58696），
+CDP 端口在监听，但 `/json/list` 返回空数组或超时；`System Events count of windows` = 0；
+整屏截图停在 OpenAI logo 加载态；Crashpad 无崩溃报告；`watch.log` 每 25~60 秒出现一次
+「连续 3 次没有主窗口，重开一次 Codex」→「窗口已恢复（页面 1 个）」→ 下一轮又是同样三行。
+
+### 根因（两层叠在一起）
+1. **新版 Codex 26.1117 冷启动变慢**：主窗口 `app://-/index.html` 要 8~15 秒才出现在 CDP 里；
+   期间进程在、端口在、`/json/list` 里可能只有 avatar-overlay 或什么都没有。
+2. **看门人的「窗口丢了」判据太急**（`bin/cwe-watch.mjs`）：
+   ① `settled = etimeToSec(etime) > LAUNCH_WINDOW_SEC(2)` —— 进程活过 2 秒就认为「已启动稳定」；
+   ② 每 `WINDOW_PROBE_MS = 5000` 探一次，`NO_WINDOW_STRIKES = 3` 即触发重开；
+   → 一个刚起 15 秒、还没画出窗口的正常启动，正好被凑满 3 次，被 `gracefulQuit` 杀掉再重开。
+   重开后的新进程又只有 15 秒寿命 → 稳定死循环，用户永远看不到窗口。
+
+### 改法（`bin/cwe-watch.mjs`，四处）
+1. 新增 `LAUNCH_SETTLE_MS = 30000`：进程至少要活 30 秒才参与「窗口是否丢了」的判定。
+2. 新增 `LOST_WINDOW_GRACE_MS = 20000`：改成按「窗口已丢失多久」判定，而不是「探了几次」；
+   必须连续丢失 ≥20 秒且 ≥3 次采样才动手。
+3. 新增 `noWindowLostSince` 计时器；**进程换过就重新计时**（以前新进程会继承上一轮攒的 strike，
+   刚起来 1 秒就被再杀一次）。
+4. `NO_WINDOW_RECOVER_COOLDOWN_MS` 60s → 90s；日志改成「主窗口已丢失 N 秒，重开一次」。
+
+### 验证
+- `node --check bin/cwe-watch.mjs` OK
+- 重新 bootstrap launchd 后观察 40 秒：Codex pid **62132 全程未变**（改前同样时长必被杀一次）
+- `node bin/cwe.mjs check --json`：ok true / shellReady true / runtimeVersion 0.8.8 / installedVersion 26.1117.41037，
+  matches 全绿（frame/main/surfaceBacking/leftSidebar/conversationSidebar/composer 均 1-1）
+- 整屏截图：壁纸完整、侧栏玻璃正常、正文可读
+- `node tools/test-renderer.mjs` 7 项全 ✓；`npm test` 全绿 ROTATION_TEST_PASS
+- `node tools/pack.mjs` → dist/codex-wallpaper-engine-0.10.8-20261122.zip（56 files / 209.7 KiB）
+
+### 教训
+「进程活着」≠「窗口已经画出来」。Electron 冷启动有一个只有进程和端口的空窗期，
+看守类逻辑必须按「丢失持续时长」而不是「探测次数」来判，且进程换代后计时必须归零。
+另外：`/json/list` 为空不等于 CDP 挂了 —— 用 `/json/version` 区分「端口在但没页面」和「端口没了」。
+
+## 2026-11-22 11:22 · 「怎么下面又有黑边了」—— composer 下方的 footer 遮罩（runtime 0.8.8）
+
+### 症状
+用户贴底部条带图（2502x150）：左侧会话列表透亮，右侧 composer 上沿以下到窗口底是一整块不透明深灰，壁纸只到输入框为止。
+
+### 根因
+新版 Codex 在 composer 下方有一层横向渐隐：
+`div.pointer-events-none.absolute.inset-x-0.bottom-0.z-20.shiftWithTranscript-HwFV6s[class*='footer-A8ZvKV']`，rect `[291, 718, 1180, 116]`（窗口 1470x834）。它自身背景是透明的，两条伪元素在画：
+- `::before` 1147.5 × 50px，`linear-gradient(rgba(0,0,0,0), oklab(0.209035 …) calc(100% - 22px))` —— 向上渐深到不透明；
+- `::after` 1147.5 × 16px，`background-color: oklab(0.209035 …)` —— 贴底的纯实心块。
+
+### 排除项
+- `div.macos-window-backdrop`（fixed z:-1，oklab 0.19）：最底层，壁纸层压在上面，无害。
+- `div.absolute.inset-0.z-10.flex.bg-surface`（[0,46,1470,788]）：visibility:hidden 且父也 hidden，是加载占位。
+- `[data-app-shell-surface-backing]` / `MAIN` / frame：均已透明（上一轮修完）。
+- 会话列表卡片 [52,46,238,788] 的光泽渐变与 0.5px 白条：卡片自身边缘，属设计，非本轮问题。
+
+### 四档实验（/tmp/exp_footer.mjs，clip x0 y690 w1470 h144 @2x）
+- f0 现状：composer 下方整段不透明深灰。
+- f1（`::before{background-image:none}` + `::after{background-color:transparent}`）：整段变壁纸，最干净。
+- f2（22% surface 半透明）：壁纸透出来但仍有一层灰纱，比 f0 好、不如 f1。
+- f3（f1 + `backdrop-filter:blur(10px)`）：与 f1 几乎一致，这一层看不出模糊。
+定稿走 f2 的思路但按 `uiAlphaMain` 缩放：留一层可调的纱，而不是硬清零。
+
+### 改法（src/inject/runtime.js，三条 + 一个常量）
+1. 新增 `composerFade = "#root div[class*='footer-'][class~='pointer-events-none'].absolute.bottom-0.z-20"`，挂进 `surfaces`（紧跟 `contentFade`）。
+2. `s.composerFade{background-color:transparent}`
+3. `s.composerFade::before{background-image:linear-gradient(transparent, tint(base, am*0.92) calc(100% - 22px))}`
+4. `s.composerFade::after{background-color:tint(base, am)}`
+
+★ 同样按 `uiAlphaMain` 缩放：`am = 0` 时整段全透明、壁纸铺到窗口底；调高则不透明层自动回来兜住输入框可读性。别把它当成固定不透明度。
+
+### 验证
+- `node --check src/inject/runtime.js` → CHECK_OK
+- `curl -X POST http://127.0.0.1:56561/wallpaper-engine/apply -d '{}'` 重注入后 `window.__CWE.version = 0.8.8`
+- 截图：composer 下方直到窗口底都是壁纸，输入框是唯一实色玻璃块，无黑带
+- `node tools/test-renderer.mjs` 7 项全 ✓；`npm test` 全绿 ROTATION_TEST_PASS
+
+## 2026-11-22 11:05 · 「这个地方没有接到一起」—— 侧栏与主区接缝（runtime 0.8.7）
+
+### 症状
+用户贴局部图（2112x360）：窗口左上角，左侧栏与会话列表玻璃在 x≈290 处与右侧主区分成两块 —— 主区顶部有一条自己的深色带、面板左上 12px 圆角外露出壁纸缺口，两侧亮度基准不同，看起来"没接到一起"。
+
+### 根因（三条叠加，缺一不可）
+1. **主区顶部的渐变遮罩**（主因）：`#root div.pointer-events-none.absolute.inset-x-0.top-0.z-20.h-[var(--app-shell-content-fade-height,...)]`，rect `[291, 0, 1180, 58]`，只盖主区不盖侧栏：
+   `background-image: linear-gradient(oklab(0.209035 … / 0.95), 同色 /0.92 30px, 同色 /0.6 42px, rgba(0,0,0,0))` —— 把主区顶部 58px 压到接近不透明中灰，而侧栏那一段还是纯壁纸。
+2. **壳层 frame 自带纵向渐变**：`[data-app-shell-frame]` 的 `background-color` 已被旧代码透明化，但 `background-image: linear-gradient(color(srgb 0.0934 0.0947 0.0919 / 0.5), 同色)` 一直没清，是顶部深色的第二来源。
+3. **两条 0.5px 内描边**：`[data-app-shell-surface-backing]::after` 与 `[data-app-shell-main-surface]` 有 `box-shadow: rgba(255,255,255,0.082) 0 0 0 0.5px inset`，会话列表卡片 `[data-sidebar-navigation-root]` 另有 `::before` 的同色 0.5px 白条 —— 合起来就是截图上 x≈290 那条竖细线。
+
+### 排除项（别误判）
+- `header.h-toolbar` 与该位置的 `HEADER.[anchor-scope:--titlebar-end-controls]`：前者 visibility:hidden，后者背景 alpha 0.01，都不是元凶。
+- `div.macos-window-backdrop`（oklab 0.19，fixed z:-1）在最底层，被壁纸层压住，无害。
+- 左上 12px 圆角：g1（保留圆角）/ g2（圆角归零）两张 zoom 图 sha 完全相同（57ac3169…），在这个尺度上视觉不可见 —— 保留原生圆角更完整。
+
+### 改法（src/inject/runtime.js，四处）
+1. 新增常量 `contentFade = "#root div.pointer-events-none.absolute[class*='app-shell-content-fade-height']"`，并挂进 `surfaces`（紧跟 `surfaceBacking`）。
+2. `s.frame + "{background-image:none !important;}"` —— 清掉壳层那条纵向渐变。
+3. `s.surfaceBacking + "::after," + s.main + "::after"{box-shadow:none !important;border-color:transparent !important;}` —— 清 0.5px 内描边。
+4. 遮罩软化（不彻底清零，留一层按 `uiAlphaMain` 缩放的极淡渐变兜住标题可读性；`uiAlphaMain=0` 时自动让位）：
+   `background-image: linear-gradient(tint(base, am*0.55), tint(base, am*0.28) 30px, tint(base, am*0.1) 44px, transparent 58px)`，并在 `am < 0.999` 时同时 `backdrop-filter:none`。
+
+### 试过但否决
+- 给 `aside::before` 补 46px 玻璃（SIDETOP）：与下方会话列表卡片色差明显（偏亮偏青），反而更脏。
+- 把 backing/main 的 12px 圆角归零：视觉无差别（见上）。
+- 把 fade 完全清零：顶部通透好看，但标题在亮壁纸上可读性打折，故保留极淡一层。
+
+### 验证
+- `node --check src/inject/runtime.js` 通过；`curl -X POST .../apply` 返回 `{"ok":true}`；`window.__CWE.version = 0.8.7`
+- 截图 `/tmp/cwe-h1.png`（1470x380@2x）、`/tmp/cwe-h1-zoom.png`（x230 y0 180x100@10x）、`/tmp/cwe-seam-final.png`（x250 y0 120x90@12x）、`/tmp/cwe-final.png`（整窗）：整条顶部都是壁纸，侧栏玻璃与主区连成一片，竖细线消失，标题仍可读
+- 现场实测：`contentFade` 的 computed `background-image` = 三段全透明的渐变（因为当前 config 是 `cweUiAlpha 0 / cweUiAlphaMain 0`，`am*0.55 = 0`），`backdrop-filter: none`；`[data-app-shell-surface-backing]` 的 `::after` box-shadow `none`；`frame` 的 `background-image` `none`
+- ⚠ 这条规则是「按 uiAlphaMain 缩放」的：`cweUiAlphaMain 0` 时它输出全透明（当前状态，最通透）；把 uiAlphaMain 调上去，顶部才会按比例重新压一点暗兜住标题。不要把 0.55/0.28/0.1 这三档当成固定不透明度
+- `node tools/test-renderer.mjs` 7 项全 ✓；`npm test` 全绿（ROTATION_TEST_PASS）
+- `node tools/pack.mjs` → dist/codex-wallpaper-engine-0.10.6-20261122.zip
+
+### 踩坑（这轮又踩了一次）
+调试用 CSS 必须带 `#root`，否则压不过插件规则（插件写的是 `#root [data-app-shell-surface-backing]` 这类带 id 的选择器，裸属性选择器特异性不够）。
+CDP 连主 target 用 `import { connectMain } from "src/host/cdp.mjs"; await connectMain(9333)` —— 手写 fetch `/json/list` 再按 url 过滤，在页面刚重载时会拿到 undefined。
+
+## 2026-11-22 10:34 · 适配 Codex 26.1117.41037：主内容区被新背衬层盖死（runtime 0.8.6）
+
+### 症状
+用户升级 Codex 后，主内容区（右侧整块）彻底看不到壁纸，左侧会话列表玻璃正常。`node bin/cwe.mjs check --json` 全绿、`shellReady true`、`installedVersion 26.1117.41037` —— 选择器都命中，纯粹是视觉被盖。
+
+### 根因
+新版在 workspace 容器里新增一层绝对定位底衬，铺满整块主区且不透明：
+
+```html
+<div aria-hidden="true" data-app-shell-surface-backing="true"
+     class="pointer-events-none absolute inset-y-0 end-0 rounded-s-xl-base bg-surface"
+     style="inset-inline-start: 290px;"></div>
+```
+
+- rect `[290, 0, 1180, 834]`，`inset-inline-start: 290px` 正好是左侧栏宽度
+- computed `background-color: oklab(0.209035 -0.000682718 0.000930065)`（不透明中灰）
+- 父：`div.relative.flex.min-h-0.min-w-0.flex-1` 带 `data-app-shell-workspace="true"`
+- 插件原有的透明化只覆盖 `s.frame` 与 `s.main`，没覆盖这一层
+
+**排除项（别被误导）**：另有 `div.absolute.inset-0.z-10.flex.items-center.justify-center.bg-surface`（rect `[0,46,1470,788]`、z-index 10），但它的 visibility 与父 host 都是 hidden，是加载占位，不是元凶。
+
+### 判定实验（三档对照，都已截图）
+给该层分别注入 transparent / 8% / 18% 三种 `background-color`：三档壁纸都完整显出，只是浓淡不同；transparent 一档与期望视觉完全一致（壁纸清晰、正文可读、左侧会话列表玻璃不变）。
+
+### 改法（src/inject/runtime.js）
+1. 升 `VERSION` 0.8.4 → 0.8.6（0.8.5 是我这轮中途的试验值，同批已覆盖）
+2. 新增常量 `surfaceBacking`：
+   `"#root [data-app-shell-surface-backing], #root [data-app-shell-workspace] > .pointer-events-none.absolute.bg-surface"`
+   —— 属性是第一依据，class 组合只在同一父容器下兜底，避免误伤弹层
+3. `surfaces` 里挂 `surfaceBacking`（顺带让 `cwe check` 的 matches 能显示它，现在是 `total 1 / visible 1`）
+4. `themeCss()` 的 out 里，紧跟 main/webview 两条之后加：
+   `s.surfaceBacking + "{background-color:" + tint(base, over) + " !important;background-image:none !important;}"`
+   —— 走和 main 同一条 over 公式，同一块底板，不多叠一层
+5. 紧跟再加一条：`shell + ":has(" + s.surfaceBacking + ") :is(" + s.main + "){background-color:transparent !important;}"`
+   —— 背衬存在时 main 不再上色，否则两块 18% 会叠成 `1-(1-.18)^2`；旧版没有背衬，`:has()` 不命中，main 照旧承载
+
+### 验证
+- 实测背衬 `bg` 从 `oklab(0.209…)` 变为 `color(srgb 0 0 0 / 0)`，`background-image: none`；`main` 仍为 `color(srgb 0 0 0 / 0)`；主区底板回归 frame 的 18%（与 0.8.4 旧版同）
+- 会话列表玻璃未受影响：`color(srgb .047 .070 .098 / 0.13)` + `blur(4px) saturate(1.8) brightness(1.08)`
+- `node bin/cwe.mjs check --json`：ok true / runtime 0.8.6 / shellReady true / surfaceBacking 1-1
+- `node tools/test-renderer.mjs` 全绿；`npm test`（server / presets / payload / faces / rotation）全绿
+- 截图 `/tmp/cwe-fixed.png`：壁纸完整、正文可读、左侧玻璃不变
+
+### 重载方式（这轮用过）
+`curl -s -X POST http://127.0.0.1:56561/wallpaper-engine/apply -H 'content-type: application/json' -d '{}'` —— injector 每次从磁盘读 runtime.js，不用重启宿主；但 `VERSION` 必须变，否则页面里的幂等分支会直接复用旧代码。
 
 ## 2026-11-18 18:47 · 把整个插件开源到 GitHub（0.10.4）
 

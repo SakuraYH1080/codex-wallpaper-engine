@@ -116,6 +116,7 @@ export function serveFile(req, res, absPath, { cacheControl = "no-cache", stat =
     if (head) { res.end(); return true; }
     const stream = createReadStream(absPath);
     stream.on("error", () => res.destroy());
+    res.on("close", () => { if (!stream.destroyed) stream.destroy(); });
     stream.pipe(res);
     if (onServed) onServed(size);
     return true;
@@ -130,6 +131,7 @@ export function serveFile(req, res, absPath, { cacheControl = "no-cache", stat =
   if (head) { res.end(); return true; }
   const stream = createReadStream(absPath, { start, end });
   stream.on("error", () => res.destroy());
+  res.on("close", () => { if (!stream.destroyed) stream.destroy(); });
   stream.pipe(res);
   if (onServed) onServed(len);
   return true;

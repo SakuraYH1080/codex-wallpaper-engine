@@ -26,24 +26,28 @@ const INVENTORY_TTL_MS = 5_000;
 
 const VIDEO_EXT_RE = /^(mp4|webm)$/i;
 
-export function createInventory({ log = () => {}, tokenFor } = {}) {
+export function createInventory({ log = () => {}, tokenFor, pruneTokens = null } = {}) {
   let mem = null;        // { at, payload }
   let inflight = null;   // Promise
 
   const stats = { builds: 0, cacheHits: 0, lastBuildMs: 0, lastError: null, total: 0 };
 
   // ---------- URL 铸造 ----------
-  function mediaUrl(abs, kind = "media") {
-    return "/wallpaper-engine/" + kind + "/" + tokenFor(abs, kind);
+  function mediaUrl(abs, kind = "media", keep = null) {
+    const t = tokenFor(abs, kind);
+    if (keep) keep.add(t);
+    return "/wallpaper-engine/" + kind + "/" + t;
   }
 
-  function previewUrl(abs) {
+  function previewUrl(abs, keep = null) {
     if (!abs) return null;
-    return "/wallpaper-engine/preview/" + tokenFor(abs, "preview");
+    const t = tokenFor(abs, "preview");
+    if (keep) keep.add(t);
+    return "/wallpaper-engine/preview/" + t;
   }
 
   // ---------- 条目 ----------
-  function rowFor(f, metaEntryFor) {
+  function rowFor(f, metaEntryFor, keep = null) {
     const type = VIDEO_EXT_RE.test(f.ext) ? "video" : "image";
     const row = {
       id: f.id,
@@ -52,8 +56,8 @@ export function createInventory({ log = () => {}, tokenFor } = {}) {
       contentrating: metaEntryFor.contentrating || null,
       schemeColor: null,
       source: "upload",
-      media: mediaUrl(f.file, "media"),
-      preview: previewUrl(f.file),
+      media: mediaUrl(f.file, "media", keep),
+      preview: previewUrl(f.file, keep),
       frameUrl: null,
       propsUrl: null,
       hidden: false,
@@ -68,15 +72,21 @@ export function createInventory({ log = () => {}, tokenFor } = {}) {
     const t0 = Date.now();
     const uploadDir = getUploadDir();
     const wallpapers = [];
+    const keepTokens = new Set();
+    let scanOk = false;
     try {
       const meta = readUploadMeta();
       for (const f of enumerateUploads(uploadDir)) {
-        wallpapers.push(rowFor(f, metaEntry(meta, f.id)));
+        wallpapers.push(rowFor(f, metaEntry(meta, f.id), keepTokens));
       }
+      scanOk = true;
     } catch (err) {
       // 上传目录没挂载 / 权限不对：回空清单，但要把原因留在 stats 里
       stats.lastError = String((err && err.message) || err);
       log("warn", "inventory scan failed: " + stats.lastError);
+    }
+    if (scanOk && pruneTokens) {
+      try { pruneTokens(keepTokens); } catch {}
     }
     wallpapers.sort((a, b) => naturalCompare(a.title || "", b.title || ""));
 

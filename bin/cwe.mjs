@@ -31,12 +31,20 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..");
 
-const { startDaemon, readRuntime, clearRuntime, desiredCdpPort, RUNTIME_PATH, LOG_PATH, PID_PATH } =
+const { startDaemon, readRuntime, clearRuntime, desiredCdpPort, readDaemonLock, RUNTIME_PATH, LOG_PATH, PID_PATH, DAEMON_LOCK_PATH } =
   await import("../src/host/daemon.mjs");
 const { getConfig, loadConfig, updateConfig, resetConfig, CONFIG_PATH } = await import("../src/host/config.mjs");
 const { ensureDataDirs } = await import("../src/host/data-dir.mjs");
 const { findAppBinary, describeSearch } = await import("../src/host/app-path.mjs");
 const { pickCdpPort, describePick } = await import("../src/host/port-pick.mjs");
+const {
+  clearStaleSingleton,
+  findNodeProcesses,
+  isPidAlive,
+  launchCodexApp,
+  readSingletonInfo,
+  releaseLock,
+} = await import("../src/host/lock.mjs");
 
 const argv = process.argv.slice(2);
 const cmd = argv[0] || "help";
@@ -77,41 +85,83 @@ async function callApi(path, opts = {}) {
 
 /* ═════════ start ═════════ */
 
+async function probeLiveHost() {
+  const live = readRuntime();
+  if (live && live.pid && isPidAlive(live.pid)) {
+    try {
+      const res = await fetch(live.url + "/wallpaper-engine/status", { signal: AbortSignal.timeout(1200) });
+      if (res.ok) return live;
+    } catch {}
+  }
+  return null;
+}
+
 async function cmdStart() {
   ensureDataDirs();
   const wantPort = opt("port");
   const verbose = flag("verbose") || flag("v");
+  const idleSec = Number(opt("idle-exit") || 0);
+  const idleShutdownMs = Number.isFinite(idleSec) && idleSec > 0 ? idleSec * 1000 : 0;
+
+  // 前台与后台共享单实例检查：已在运行就直接复用，不制造第二个进程。
+  const live = await probeLiveHost();
+  if (live) {
+    say("守护已经在跑 pid=" + live.pid + "  " + live.url + "（" + (live.version || "?") + (live.managedBy === "watch" ? " · 看门人托管" : "") + "），不再起第二个。");
+    say("要重启就先 cwe stop。");
+    return 0;
+  }
+  const lockOwner = readDaemonLock();
+  if (lockOwner && isPidAlive(lockOwner.pid)) {
+    say("守护正在启动中 pid=" + lockOwner.pid + "，不再重复启动。");
+    return 0;
+  }
 
   if (flag("detach")) {
-    // 单实例闸门：看守（cwe-watch）和我手动 start 会各拉一个，两个守护抢同一份
-    // runtime.json，页面被注入两遍、端口一会儿变一个。起之前先探一次：活着就复用。
-    const live = readRuntime();
-    if (live && live.pid) {
-      try {
-        const res = await fetch(live.url + "/wallpaper-engine/status", { signal: AbortSignal.timeout(1200) });
-        if (res.ok) {
-          say("守护已经在跑 pid=" + live.pid + "  " + live.url + "（" + (live.version || "?") + "），不再起第二个。");
-          say("要重启就先 cwe stop。");
-          return 0;
-        }
-      } catch (e) { /* 探不到就当它死了，继续起 */ }
-    }
     const out = openSync(LOG_PATH, "a");
-    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "start", ...(wantPort ? ["--port", String(wantPort)] : [])], {
+    const spawnArgs = [fileURLToPath(import.meta.url), "start"];
+    if (wantPort && wantPort !== true) spawnArgs.push("--port", String(wantPort));
+    if (idleShutdownMs > 0) spawnArgs.push("--idle-exit", String(idleSec));
+    const child = spawn(process.execPath, spawnArgs, {
       detached: true,
       stdio: ["ignore", out, out],
       cwd: ROOT,
     });
     child.unref();
+    // 短暂等待子进程落盘 runtime.json，避免并发调用者立刻又拉起第二个
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      const ready = await probeLiveHost();
+      if (ready) {
+        say("守护已在后台启动 pid=" + ready.pid + "  " + ready.url);
+        say("日志：" + LOG_PATH);
+        return 0;
+      }
+    }
     say("守护已在后台启动 pid=" + child.pid);
     say("日志：" + LOG_PATH);
     say("用 cwe status 看它起来没有。");
     return 0;
   }
 
-  const d = await startDaemon({ port: wantPort || null, verbose });
+  let d;
+  try {
+    d = await startDaemon({
+      port: wantPort || null,
+      verbose,
+      idleShutdownMs,
+      onShutdown: (reason) => {
+        if (reason === "idle" || reason === "http-shutdown") process.exit(0);
+      },
+    });
+  } catch (e) {
+    if (e && e.code === "CWE_ALREADY_RUNNING") {
+      say("守护已经在跑 pid=" + (e.owner?.pid || "?") + "，不再起第二个。");
+      return 0;
+    }
+    throw e;
+  }
   say("宿主 " + d.url + "  （端口 " + d.port + "）");
-  say("注入目标 127.0.0.1:" + (Number(wantPort) || d.config.cwePort || 9333));
+  say("注入目标 127.0.0.1:" + (d.cdpPort || Number(wantPort) || d.config.cwePort || 9333));
   say("配置 " + CONFIG_PATH);
   say("日志 " + LOG_PATH);
   say("");
@@ -122,7 +172,7 @@ async function cmdStart() {
     if (stopping) return;
     stopping = true;
     say("\n[" + sig + "] 退出中…");
-    await d.close();
+    await d.close(sig);
     process.exit(0);
   };
   process.on("SIGINT", () => stop("SIGINT"));
@@ -135,22 +185,73 @@ async function cmdStart() {
 
 async function cmdStop() {
   const rt = readRuntime();
-  let pid = rt && rt.pid ? rt.pid : null;
-  if (!pid && existsSync(PID_PATH)) {
-    try { pid = Number(readFileSync(PID_PATH, "utf8").trim()) || null; } catch { pid = null; }
+  let stoppedWatchHosted = false;
+
+  // 若宿主由看门人在进程内托管，走 HTTP /shutdown 温和停止并暂停本轮托管，
+  // 绝不 SIGTERM 看门人本身（否则 launchd KeepAlive 会在 10s 后立刻重启它）。
+  if (rt && rt.managedBy === "watch" && rt.url) {
+    try {
+      const res = await fetch(rt.url + "/wallpaper-engine/shutdown", {
+        method: "POST",
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) {
+        stoppedWatchHosted = true;
+        say("已通知看门人停止托管宿主（pid " + rt.pid + "）。");
+      }
+    } catch {}
+    if (!stoppedWatchHosted && rt.pid && isPidAlive(rt.pid)) {
+      try {
+        process.kill(rt.pid, "SIGUSR1");
+        stoppedWatchHosted = true;
+        say("已发 SIGUSR1 通知看门人停止托管宿主（pid " + rt.pid + "）。");
+      } catch {}
+    }
   }
-  if (!pid) { say("没有在跑的守护。"); clearRuntime(); return 0; }
-  try {
-    process.kill(pid, "SIGTERM");
-    say("已发 SIGTERM 给 pid " + pid);
-  } catch (e) {
-    say("pid " + pid + " 已经不在了（" + (e && e.code) + "）");
+
+  // 清理独立的 cwe start 守护进程（含 runtime.json 指向的以及历史残留的孤儿守护）。
+  const targets = new Set();
+  if (!stoppedWatchHosted) {
+    if (rt && rt.pid && rt.managedBy !== "watch") targets.add(Number(rt.pid));
+    if (existsSync(PID_PATH)) {
+      try {
+        const p = Number(readFileSync(PID_PATH, "utf8").trim()) || 0;
+        if (p && (!rt || rt.managedBy !== "watch" || p !== Number(rt.pid))) targets.add(p);
+      } catch {}
+    }
   }
+  const orphans = findNodeProcesses("cwe.mjs", {
+    argMatch: (args) => args[0] === "start",
+    excludePid: process.pid,
+  });
+  for (const o of orphans) targets.add(o.pid);
+
+  if (!stoppedWatchHosted && targets.size === 0) {
+    say("没有在跑的守护。");
+    clearRuntime();
+    releaseLock(DAEMON_LOCK_PATH);
+    return 0;
+  }
+
+  for (const pid of targets) {
+    if (!pid || pid === process.pid) continue;
+    try {
+      process.kill(pid, "SIGTERM");
+      say("已发 SIGTERM 给 pid " + pid);
+    } catch (e) {
+      if (e && e.code !== "ESRCH") say("无法停止 pid " + pid + "（" + e.code + "）");
+    }
+  }
+
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 100));
-    if (!readRuntime()) break;
+    const anyAlive = [...targets].some((p) => isPidAlive(p));
+    if (!anyAlive && !readRuntime()) break;
   }
-  clearRuntime();
+  if (!stoppedWatchHosted) {
+    clearRuntime();
+    releaseLock(DAEMON_LOCK_PATH);
+  }
   say("守护已停。");
   return 0;
 }
@@ -205,7 +306,7 @@ async function cmdStatus() {
   };
   if (asJson) { say(j(out)); return 0; }
 
-  say("守护：" + (alive ? "在跑" : "进程活着但 HTTP 不通"));
+  say("守护：" + (alive ? ("在跑" + (rt.managedBy === "watch" ? "（由看门人单进程托管）" : "（独立进程）")) : "进程活着但 HTTP 不通"));
   say("  宿主     " + rt.url + "  (pid " + rt.pid + (rt.version ? " · " + rt.version : "") + ")");
   say("  页面注入 " + (page && page.mounted ? "已挂上 · " + (page.kind || "-") + " · 不透明度 " + page.opacity + "%" : "未挂上"));
   if (page?.mediaStatus === "loading") say("  媒体     正在加载");
@@ -420,8 +521,6 @@ async function cmdLaunch() {
     return 1;
   }
 
-  // 端口要先挑：不挑的话 Codex 可能因为端口被占而根本没开 CDP，
-  // 之后所有「注入失败」都只是这个原因的回声。
   const preferred = Number(opt("port") || desiredCdpPort());
   const pick = await pickCdpPort(preferred);
   if (pick.state === "cdp") {
@@ -432,12 +531,22 @@ async function cmdLaunch() {
   const port = pick.port;
   const profile = opt("profile");
 
-  const args = ["--remote-debugging-port=" + String(port)];
-  if (profile && profile !== true) args.push("--user-data-dir=" + resolve(profile));
+  // 无独立 --profile 时先检查是否已有无端口实例在跑，避免再起一个去抢 SingletonLock
+  if (!(profile && profile !== true) && app.bundle) {
+    const sInfo = readSingletonInfo(app.bundle);
+    if (sInfo && sInfo.alive) {
+      say("检测到 Codex 已经在运行（pid=" + sInfo.pid + "，未开启调试端口）。");
+      say("为避免多开冲突或中断当前会话 / Work 模式，请先退出 Codex（⌘Q）后再运行 cwe launch。");
+      return 1;
+    }
+    clearStaleSingleton(app.bundle);
+  }
 
-  const child = spawn(app.bin, args, { detached: true, stdio: "ignore" });
-  child.unref();
-  say("已启动 Codex pid=" + child.pid + "  " + app.bin);
+  const launched = launchCodexApp(app, port, { profile, log: (m) => say(m) });
+  if (!launched.ok) {
+    die("启动 Codex 失败：" + (launched.error || "未知错误"));
+  }
+  say("已启动 Codex（" + launched.method + (launched.pid ? " pid=" + launched.pid : "") + "）  " + (app.bundle || app.bin));
   say("  " + describePick(pick, preferred));
   if (profile && profile !== true) say("  用户目录 " + resolve(profile));
   if (port !== preferred) say("  提示：配置里的 cwePort 是 " + preferred + "，被别的程序占着；想固定就用 cwe set cwePort=" + port);
@@ -707,6 +816,17 @@ const PLIST_PATH = join(LAUNCH_AGENTS, PLIST_LABEL + ".plist");
 const WATCH_SCRIPT = join(HERE, "cwe-watch.mjs");
 
 function plistXml(nodePath) {
+  const pathParts = [
+    dirname(nodePath),
+    join(homedir(), ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+  ];
+  const envPath = [...new Set(pathParts.filter(Boolean))].join(":");
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -730,7 +850,7 @@ function plistXml(nodePath) {
     '  <key>EnvironmentVariables</key>',
     '  <dict>',
     '    <key>PATH</key>',
-    '    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>',
+    '    <string>' + envPath + '</string>',
     '  </dict>',
     '  <key>StandardOutPath</key>',
     '  <string>' + join(DATA_DIR_FOR_PLIST(), "watch.launchd.log") + '</string>',
@@ -842,20 +962,14 @@ function cmdAutostart() {
       say("可以手动跑一次：launchctl load -w " + PLIST_PATH);
       return 1;
     }
-    // 立刻把守护也拉起来，别等用户下次点 Codex
-    try {
-      const rt = readRuntime();
-      if (!rt) {
-        const child = spawn(process.execPath, [join(HERE, "cwe.mjs"), "start", "--detach"], { detached: true, stdio: "ignore" });
-        child.unref();
-      }
-    } catch (e) {}
-    say("已开启开机自启");
+    // 看门人已采用单进程按需托管模式：发现 Codex 带调试端口时会自动在进程内起宿主，
+    // 不再额外 detach 第二个常驻 Node 进程。
+    say("已开启开机自启（单进程按需托管模式）");
     say("  看门人  " + WATCH_SCRIPT);
     say("  配置    " + PLIST_PATH);
     say("  日志    " + join(DATA_DIR_FOR_PLIST(), "watch.log"));
     say("");
-    say("点 Dock 启动时，看门人会在进程刚出现时尝试补调试端口。");
+    say("点 Dock 启动时，看门人会通过 LaunchServices 带调试端口重开 Codex，并仅在 Codex 运行时托管壁纸宿主。");
     return 0;
   }
 

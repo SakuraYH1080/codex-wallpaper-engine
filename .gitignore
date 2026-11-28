@@ -8,6 +8,8 @@ Escape from Dark.mp4
 dist/
 .backups/
 *.zip
+*.bak
+*.bak.*
 
 # 开发过程截图（30 张真机过程图，22MB）
 docs/shots/

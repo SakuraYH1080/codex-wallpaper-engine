@@ -20,10 +20,10 @@
   // 只比版本号踩过坑：同一个版本号下改过两次样式，第二次的改动永远进不来 ——
   // 页面里的旧实例版本号相同，直接 return，新的 CSS 一个字都到不了 DOM。
   // 所以改样式/结构时改 FP 就行，不必每次都想版本号该叫几。
-  var VERSION = "0.17.8";
+  var VERSION = "0.17.9";
   // 结构性改动（横向 tab → 左侧导航 + 玻璃变量 + 单次挂载）必须同时升 FP：
   // 只升版本号时，若同名版本曾注入过，旧实例会原样留在页面上。
-  var FP = "native-21-no-note"
+  var FP = "native-22-perf";
   // 实例令牌：页面里可能残留上一次注入的观察器，只有当前实例能继续挂入口。
   var INSTANCE = {};
   if (CWE.panel && CWE.panel.version === VERSION && CWE.panel.fp === FP) return;
@@ -1588,6 +1588,7 @@
 
   var navEntry = null;
   var navResizeObserver = null;
+  var navCheckTimer = 0;
 
   /**
    * 把入口按钮摆到「侧栏最底部那一叠（用量 + 头像）的正上方」。
@@ -1715,7 +1716,18 @@
         if (typeof MutationObserver === "function") {
           navResizeObserver = new MutationObserver(function () {
             if (CWE.panel && CWE.panel.__inst && CWE.panel.__inst !== INSTANCE) { try { navResizeObserver.disconnect(); } catch (eG) {} navResizeObserver = null; return; }
-            if (!state.destroyed && (!navEntry || !nav.contains(navEntry))) mountNativeEntry();
+            if (state.destroyed || navCheckTimer) return;
+            // 合并同一帧内 React 对侧栏的连续变更，避免高频同步 DOM 重排
+            navCheckTimer = setTimeout(function () {
+              navCheckTimer = 0;
+              if (state.destroyed) return;
+              if (CWE.panel && CWE.panel.__inst && CWE.panel.__inst !== INSTANCE) { try { navResizeObserver && navResizeObserver.disconnect(); } catch (eG2) {} navResizeObserver = null; return; }
+              if (!navEntry || !nav.contains(navEntry)) mountNativeEntry();
+              else if (document.querySelectorAll('[data-cwe-entry="wallpaper"]').length > 1) {
+                reconcileEntries();
+                syncLauncher();
+              }
+            }, 80);
           });
           navResizeObserver.observe(nav, { childList: true, subtree: true });
         }
@@ -1737,14 +1749,13 @@
    * （Codex 启动时侧栏是异步挂载的）。挂上之后交给已有的 MutationObserver 看管。
    */
   var bootTimer = 0;
-  // 兜底心跳：旧实例的观察器最多能再塞一个进来，塞完它自己就断开了。
-  // 这里每 1.5s 收敛一次，不必等用户开面板。
+  // 一次性延迟复核：取代原每 1.5s 永久常驻的 setInterval，兼顾旧实例替换去重与零常驻开销。
   var entrySweep = 0;
   function startEntrySweep() {
     if (entrySweep || state.destroyed) return;
-    entrySweep = setInterval(function () {
-      if (state.destroyed) { clearInterval(entrySweep); entrySweep = 0; return; }
-      if (!navEntry || !navEntry.parentNode) return;
+    entrySweep = setTimeout(function () {
+      entrySweep = 0;
+      if (state.destroyed) return;
       try {
         if (document.querySelectorAll('[data-cwe-entry="wallpaper"]').length > 1) {
           reconcileEntries();
@@ -2229,9 +2240,10 @@
     state.open = false;
     state.loadSeq++;
     state.saveSeq++;
-    [state.saveTimer, dragTimer, msgTimer, relayouting, refreshTimer, undoTimer, warmupTimer].forEach(function (t) { if (t) clearTimeout(t); });
+    [state.saveTimer, dragTimer, msgTimer, relayouting, refreshTimer, undoTimer, warmupTimer, navCheckTimer, entrySweep].forEach(function (t) { if (t) clearTimeout(t); });
+    navCheckTimer = 0;
+    entrySweep = 0;
     if (bootTimer) { try { clearInterval(bootTimer); } catch (eB) {} bootTimer = 0; }
-    if (entrySweep) { try { clearInterval(entrySweep); } catch (eS) {} entrySweep = 0; }
     try { window.removeEventListener("resize", scheduleRelayout, false); } catch (e) {}
     try { window.removeEventListener("keydown", onKey, true); } catch (e) {}
     if (themeObserver) { try { themeObserver.disconnect(); } catch (e) {} themeObserver = null; }

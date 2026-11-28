@@ -10,7 +10,7 @@
 
   // 版本号是「换代码」的开关：页面里已有的运行时版本不同会先 unmount 再重建。
   // 改 runtime.js 之后必须一起改这里，否则幂等分支会让新代码永不生效。
-  const VERSION = "0.8.4";
+  const VERSION = "0.8.10";
   const ROOT_ID = "cwe-root";
   const STYLE_ID = "cwe-style";
   const FX_ID = "cwe-fx";
@@ -26,6 +26,18 @@
   const composer = "#root :is([data-composer-surface-variant],[class*='ComposerLayoutRoot-'])";
   const code = "#root div:is([class~='Root-iW7ipz'],[class*='Root-']:has(> [class*='ActionBar-']):has([data-code-block-source] > pre))";
   const elevated = ":is(.bg-surface-elevated,.bg-surface-elevated-secondary)";
+  // Codex 26.1117 起在 workspace 里铺了一层绝对定位的 bg-surface 背衬（属性 data-app-shell-surface-backing），
+  // 它盖住整块主内容区、把壁纸整个挡掉。属性是第一依据，class 组合只在同一父容器下兜底，避免误伤弹层。
+  const surfaceBacking = "#root [data-app-shell-surface-backing], " +
+    "#root [data-app-shell-workspace] > .pointer-events-none.absolute.bg-surface";
+  // Codex 26.1117 起在主内容区顶部压了一条渐变遮罩（h-[var(--app-shell-content-fade-height)]）。
+  // 它只盖主区、不盖侧栏，把主区顶 58px 压到接近不透明的 surface 色，
+  // 于是侧栏（透壁纸）与主区（实色带）在 x=侧栏宽度处断开 —— 这是「没接到一起」的主因。
+  const contentFade = "#root div.pointer-events-none.absolute[class*='app-shell-content-fade-height']";
+  // 输入框下面那层横向渐隐（footer-A8ZvKV，absolute inset-x-0 bottom-0 z-20）。
+  // 它用 ::before 一条 50px 的向上渐深渐变 + ::after 一条 16px 的不透明实心块，
+  // 把 composer 以下到窗口底整段压成 surface 色 —— 壁纸只到输入框上沿为止。
+  const composerFade = "#root div[class*='footer-'][class~='pointer-events-none'].absolute.bottom-0.z-20";
   const command = ".command-menu-dialog :is([cmdk-root],[data-cmdk-root])";
 
   const surfaces = Object.freeze({
@@ -33,6 +45,9 @@
     legacyShell: "#root > div > main.bg-surface",
     main: "#root :is([data-app-shell-main-surface],main[class*='MainContentSurface-'])",
     webview: "#root webview.bg-surface",
+    surfaceBacking,
+    contentFade,
+    composerFade,
     titlebar: frame + " :is([data-app-shell-titlebar],header.h-toolbar), " +
       "#root:not(:has([data-app-shell-titlebar],header.h-toolbar)) div.h-toolbar[class*='fallbackDragRegion-']",
     leftSidebar,
@@ -181,7 +196,6 @@
         "position:fixed", "inset:0", "z-index:0",
         "pointer-events:none", "overflow:hidden", "visibility:hidden",
         "contain:strict", "background:transparent",
-        "transform:translateZ(0)",
       ].join(";"));
       root.setAttribute("aria-hidden", "true");
       host.insertBefore(root, host.firstChild);
@@ -239,9 +253,36 @@
       "html[data-theme='light']{--cwe-surface:var(--color-surface,#ffffff);}",
       "html.electron-opaque,html,body{background-color:transparent !important;}",
       shell + "{background-color:" + tint(base, am) + " !important;}",
+      // 壳层自带一条纵向深色渐变（原生用来压暗顶部）。壁纸模式下它只剩一个效果：
+      // 把主区顶部压成一块比侧栏深的板子，于是两侧在 x=侧栏宽度处断开。
+      s.frame + "{background-image:none !important;}",
       s.legacyShell + " :is(" + s.frame + "){background-color:transparent !important;}",
       ":is(" + s.main + "," + s.webview + "){background-color:" + tint(base, a) + " !important;}",
       shell + " :is(" + s.main + "," + s.webview + "){background-color:" + tint(base, over) + " !important;}",
+      // Codex 26.1117 起新增的主内容区背衬层。它与 main 是同一层语义（main 的底板），
+      // 所以走同一条 over 公式：uiAlphaMain 盖住主区时它跟着实，否则它是透明的，
+      // 不会在旧版已有的 frame 底色上再叠一层、把壁纸压暗。
+      s.surfaceBacking + "{background-color:" + tint(base, over) + " !important;background-image:none !important;}",
+      // 背衬出现后，主内容面自己不再上色：两者是同一块底、位置重叠，
+      // 都上色会叠成 (1-(1-over)^2)。旧版没有背衬，main 照旧承载，由上面两条规则负责。
+      shell + ":has(" + s.surfaceBacking + ") :is(" + s.main + "){background-color:transparent !important;}",
+      // 主区与背衬左上角那道 0.5px 内描边：运行时把它透明化后，这条白线成了接缝处唯一的实体，
+      // 单独一条从顶到底的细线比整块色差更显眼。
+      s.surfaceBacking + "::after," + s.main + "::after{box-shadow:none !important;border-color:transparent !important;}",
+      // 顶部渐变遮罩（只盖主区、不盖侧栏）。保留一层极淡的纵向渐变兜住标题可读性，
+      // 强度跟 uiAlphaMain 走：主区设成完全透明时它也让位，设得越实它越压得住。
+      s.contentFade + "{" +
+        "background-image:linear-gradient(" + tint(base, am * 0.55) + ", " +
+        tint(base, am * 0.28) + " 30px, " + tint(base, am * 0.1) + " 44px, transparent 58px) !important;" +
+        (am >= 0.999 ? "" : "backdrop-filter:none !important;-webkit-backdrop-filter:none !important;") +
+        "}",
+      // composer 下方那层渐隐：::before 向上渐深、::after 实心铺满最底 16px，两段都用不透明 surface，
+      // 于是壁纸到输入框上沿就断了、下面是一整块深色。同样按 uiAlphaMain 缩放 ——
+      // 主区设成透明时它跟着让位（壁纸铺到窗口底），主区要压暗时它仍然兜得住输入框下沿。
+      s.composerFade + "{background-color:transparent !important;}",
+      s.composerFade + "::before{background-image:linear-gradient(transparent, " +
+        tint(base, am * 0.92) + " calc(100% - 22px)) !important;}",
+      s.composerFade + "::after{background-color:" + tint(base, am) + " !important;}",
     ];
     const solidFallbacks = [];
     const clear = "{background-color:transparent !important;background-image:none !important;}";
@@ -388,9 +429,17 @@
       }
     }
 
+    const filters = [];
+    const br = px(state.brightness, 100);
+    const ct = px(state.contrast, 100);
+    const sa = px(state.saturate, 100);
+    const bl = px(state.blur, 0);
+    if (br !== 100) filters.push("brightness(" + br + "%)");
+    if (ct !== 100) filters.push("contrast(" + ct + "%)");
+    if (sa !== 100) filters.push("saturate(" + sa + "%)");
+    if (bl > 0) filters.push("blur(" + bl + "px)");
     out.push("#" + ROOT_ID + "{opacity:" + (px(state.opacity, 100) / 100) + ";" +
-      "filter:brightness(" + px(state.brightness, 100) + "%) contrast(" + px(state.contrast, 100) + "%) " +
-      "saturate(" + px(state.saturate, 100) + "%) blur(" + px(state.blur, 0) + "px);}");
+      "filter:" + (filters.length ? filters.join(" ") : "none") + ";}");
     out.push("#" + ROOT_ID + " .cwe-slot > :is(img,video){width:100%;height:100%;object-fit:" +
       cssObjectFit() + ";object-position:" + px(state.position.x, 50) + "% " + px(state.position.y, 50) + "%;display:block;}");
     const fontPart = fontCss();
@@ -669,7 +718,10 @@
     ctx.clearRect(0, 0, w, h);
     const f = state.fx || {};
 
-    // 拖尾
+    // 拖尾：按时间老化淘汰旧点，鼠标停下后拖尾自然收尾并停止 rAF，避免永久 60fps 空转。
+    const now = performance.now();
+    const trailTtl = Math.max(160, Math.min(800, px(f.trail && f.trail.length, 420) * 0.9));
+    while (fx.trail.length && now - fx.trail[0].t > trailTtl) fx.trail.shift();
     if (f.trail && f.trail.on && fx.trail.length > 1) {
       const len = Math.min(fx.trail.length, px(f.trail.length, 420) / 6);
       ctx.globalAlpha = 1;
@@ -683,7 +735,8 @@
         const a = fx.trail[fx.trail.length - i];
         const b = fx.trail[fx.trail.length - i - 1];
         if (!a || !b) break;
-        ctx.globalAlpha = (1 - i / len) * 0.85;
+        const ageFade = Math.max(0, 1 - (now - b.t) / trailTtl);
+        ctx.globalAlpha = (1 - i / len) * ageFade * 0.85;
         if (f.trail.style === "dots") {
           ctx.beginPath();
           ctx.arc(b.x, b.y, px(f.trail.width, 3) * 0.8, 0, Math.PI * 2);
@@ -746,7 +799,7 @@
     }
     ctx.globalAlpha = 1;
 
-    if (fx.parts.length || (f.trail && f.trail.on && fx.trail.length > 2)) {
+    if (!d.hidden && (fx.parts.length || (f.trail && f.trail.on && fx.trail.length > 1))) {
       fx.raf = requestAnimationFrame(fxTick);
     } else {
       fx.raf = 0;
@@ -778,7 +831,7 @@
       },
       resize: () => { if (fx.canvas && fx.canvas.isConnected) ensureFx(); },
     };
-    window.addEventListener("pointerdown", fxHandlers.click, true);
+    window.addEventListener("pointerdown", fxHandlers.click, { capture: true, passive: true });
     window.addEventListener("pointermove", fxHandlers.move, { passive: true });
     window.addEventListener("resize", fxHandlers.resize, { passive: true });
   }
@@ -1012,16 +1065,30 @@
     root.style.visibility = appearanceActive && state.spec ? "visible" : "hidden";
     if (!appearanceActive || !state.parallax?.enabled || reduceMotion.matches) {
       parallaxReset();
-      root.style.transform = "scale(" + px(state.scale, 100) / 100 + ")" + (state.flip ? " scaleX(-1)" : "");
+      const sc = px(state.scale, 100);
+      const transforms = [];
+      if (sc !== 100) transforms.push("scale(" + (sc / 100) + ")");
+      if (state.flip) transforms.push("scaleX(-1)");
+      root.style.transform = transforms.join(" ");
     }
     if (appearanceActive && state.fx?.enabled && !reduceMotion.matches) fxInstall(); else fxUninstall();
     if (appearanceActive) mascotApply(state.mascot); else mascotTeardown();
 
     const video = elCache.slots[activeSlot]?.querySelector("video");
     if (video) {
-      if (!appearanceActive) video.pause();
+      if (!appearanceActive || d.hidden) video.pause();
       else if (video.paused && !video.ended) video.play().catch(() => {});
     }
+  }
+
+  function onVisibilityChange() {
+    if (d.hidden) {
+      const video = elCache.slots[activeSlot]?.querySelector("video");
+      if (video && !video.paused) video.pause();
+      if (fx.raf) { cancelAnimationFrame(fx.raf); fx.raf = 0; }
+      return;
+    }
+    syncAppearance();
   }
 
   /* ═════════════ 主入口 ═════════════ */
@@ -1114,6 +1181,7 @@
     reduceTransparency.removeEventListener("change", syncAppearance);
     forcedColors.removeEventListener("change", syncAppearance);
     reduceMotion.removeEventListener("change", syncAppearance);
+    d.removeEventListener("visibilitychange", onVisibilityChange);
     fxUninstall();
     parallaxReset();
     mascotTeardown();
@@ -1132,6 +1200,7 @@
     reduceTransparency.addEventListener("change", syncAppearance);
     forcedColors.addEventListener("change", syncAppearance);
     reduceMotion.addEventListener("change", syncAppearance);
+    d.addEventListener("visibilitychange", onVisibilityChange);
   } catch (e) {
     return { ok: false, error: String((e && e.stack) || (e && e.message) || e) };
   }

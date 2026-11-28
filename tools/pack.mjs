@@ -32,7 +32,7 @@ const ALWAYS = [
 const SINGLE_FILES = ["docs/ROUTE-INDEX.md", "docs/DOM-MAP.md"];
 
 const SKIP_DIR = new Set(["dist", "node_modules", ".git"]);
-const SKIP_FILE = [/^\.DS_Store$/, /^_cwe-backup-/, /^probe-.*\.(mjs|js)$/];
+const SKIP_FILE = [/^\.DS_Store$/, /^_cwe-backup-/, /^probe-.*\.(mjs|js)$/, /\.bak(\.|$)/];
 
 function walk(abs, rel, out) {
   const st = fs.statSync(abs);

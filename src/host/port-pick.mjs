@@ -68,13 +68,27 @@ export async function pickCdpPort(preferred = 9333, { span = 12, host = "127.0.0
     if (p <= MAX_PORT) candidates.push(p);
   }
 
-  for (const p of candidates) {
-    const info = await probePort(p);
-    if (info) return { port: p, state: "cdp", info };
+  // 快路径：先查首选端口，99% 情况下一次命中，避免并发扫 12 个端口。
+  const firstListening = await portListening(start, host, 250);
+  if (firstListening) {
+    const info = await probePort(start, { timeoutMs: 600 });
+    if (info) return { port: start, state: "cdp", info };
   }
 
-  for (const p of candidates) {
-    if (!(await portListening(p, host))) return { port: p, state: "free", info: null };
+  // 并行检测其余候选端口：只对正在监听的端口发 HTTP /json/version，
+  // 既避免 12×1.5s=18s 串行卡顿，又保证已存在 CDP 优先于空闲端口。
+  const rest = candidates.slice(1);
+  const listened = await Promise.all(rest.map((p) => portListening(p, host, 250)));
+  const cdpChecks = await Promise.all(
+    rest.map((p, idx) => (listened[idx] ? probePort(p, { timeoutMs: 600 }) : Promise.resolve(null)))
+  );
+  for (let i = 0; i < rest.length; i++) {
+    if (cdpChecks[i]) return { port: rest[i], state: "cdp", info: cdpChecks[i] };
+  }
+
+  if (!firstListening) return { port: start, state: "free", info: null };
+  for (let i = 0; i < rest.length; i++) {
+    if (!listened[i]) return { port: rest[i], state: "free", info: null };
   }
 
   return { port: start, state: "busy", info: null };
