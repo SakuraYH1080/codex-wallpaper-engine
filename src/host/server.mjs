@@ -438,6 +438,9 @@ export function createHostServer({ port = 9333, host = "127.0.0.1", log = () => 
     }
   });
 
+  server.keepAliveTimeout = 5000;
+  server.headersTimeout = 10000;
+
   let actualPort = port;
 
   /**

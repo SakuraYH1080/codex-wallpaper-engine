@@ -525,14 +525,15 @@ async function callTool(name, args) {
       const app = findAppBinary();
       if (!app) throw new Error("找不到 Codex / ChatGPT 桌面端可执行文件，请设置 CWE_APP_BIN");
       const preferred = Number((args && args.port) || desiredCdpPort());
-      const pick = await pickCdpPort(preferred);
-      if (pick.state === "cdp") {
+      const existing = await pickCdpPort(preferred);
+      if (existing.state === "cdp") {
         return text({
           alreadyRunning: true,
-          port: pick.port,
-          note: "调试端口 " + pick.port + " 已有 Codex 实例在监听，无需重复启动。",
+          port: existing.port,
+          note: "调试端口 " + existing.port + " 已有 Codex 实例在监听，无需重复启动。",
         });
       }
+      const pick = await pickCdpPort(preferred, { forLaunch: true });
       if (app.bundle) {
         const sInfo = readSingletonInfo(app.bundle);
         if (sInfo && sInfo.alive) {

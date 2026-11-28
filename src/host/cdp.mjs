@@ -2,7 +2,57 @@
  * 最小 CDP 客户端（零依赖，用 Node 内置 WebSocket）。
  * 只做本项目需要的四件事：连、选 target、evaluate、screenshot。
  */
+import { request as httpRequest } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
+
+/**
+ * 一次性短连接读取本地 CDP JSON 端点（agent:false + Connection:close）。
+ * 不用全局 fetch()：undici 连接池会长期维持到 9333 的 Keep-Alive TCP 套接字，
+ * 既多占 FD，也会被 ChatGPT 派生的子进程（如 SkyComputerUseService）继承。
+ */
+export function httpGetJson(port, pathname, timeoutMs = 1500) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: pathname,
+        method: "GET",
+        agent: false,
+        headers: { Connection: "close" },
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          finish(new Error("http " + res.statusCode));
+          return;
+        }
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          try {
+            finish(null, JSON.parse(Buffer.concat(chunks).toString("utf8")));
+          } catch (e) {
+            finish(e);
+          }
+        });
+        res.on("error", (e) => finish(e));
+      }
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error("http timeout"));
+    });
+    req.on("error", (e) => finish(e));
+    req.end();
+  });
+}
 
 export const MAIN_URL = "app://-/index.html";
 
@@ -124,18 +174,17 @@ export class Cdp {
  * 就得走它：跨源 iframe 在主窗口里拿不到 contentDocument，但在它自己的 target 里
  * 我们是页面本身，什么都不挡。
  */
-export async function listPages(port, { all = false } = {}) {
-  const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5000) });
-  const list = await res.json();
+export async function listPages(port, { all = false, timeoutMs = 4000 } = {}) {
+  const list = await httpGetJson(port, "/json/list", timeoutMs);
+  if (!Array.isArray(list)) return [];
   return all ? list : list.filter((t) => t.type === "page");
 }
 
-/** 探测端口上是否有可用的 Electron 调试端点。 */
-export async function probePort(port, { timeoutMs = 1500 } = {}) {
+/** 探测端口上是否有可用的 Electron 调试端点（短连接，不残留 Keep-Alive socket）。 */
+export async function probePort(port, { timeoutMs = 1200 } = {}) {
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) });
-    if (!res.ok) return null;
-    const v = await res.json();
+    const v = await httpGetJson(port, "/json/version", timeoutMs);
+    if (!v || !v.webSocketDebuggerUrl) return null;
     return { ok: true, browser: v.Browser, wsUrl: v.webSocketDebuggerUrl };
   } catch {
     return null;

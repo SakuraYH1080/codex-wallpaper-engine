@@ -5,6 +5,8 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, mkdirSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -18,8 +20,9 @@ import {
   clearStaleSingleton,
   pathEntryExists,
 } from "../src/host/lock.mjs";
-import { isMainUrl, rankMainTargets } from "../src/host/cdp.mjs";
+import { isMainUrl, rankMainTargets, probePort } from "../src/host/cdp.mjs";
 import { pickCdpPort } from "../src/host/port-pick.mjs";
+import { createInjector } from "../src/host/injector.mjs";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const tmp = mkdtempSync(join(tmpdir(), "cwe-hygiene-"));
@@ -87,7 +90,7 @@ try {
   assert.equal(ranked[0].id, "primary", "裸主窗口 URL 应排在第一位");
   console.log("✓ CDP 主窗口筛选与 Work/浮层路由隔离");
 
-  // 4. pickCdpPort 并行快检（跳过非 CDP 占用端口且在 1.5s 内返回）
+  // 4. pickCdpPort 并行快检 + forLaunch 跳过僵死/占用端口（模拟 SkyComputerUseService 继承 9333）
   const blocker = createServer();
   blocker.listen(0, "127.0.0.1");
   await once(blocker, "listening");
@@ -95,11 +98,165 @@ try {
   const t0 = Date.now();
   const picked = await pickCdpPort(busyPort, { span: 6 });
   const elapsed = Date.now() - t0;
+  const forLaunchPick = await pickCdpPort(busyPort, { span: 6, forLaunch: true });
   blocker.close();
   assert.equal(picked.state, "free");
   assert.notEqual(picked.port, busyPort);
+  assert.equal(forLaunchPick.state, "free");
+  assert.notEqual(forLaunchPick.port, busyPort);
   assert.ok(elapsed < 2000, "并行端口探测不应慢于 2s，实际 " + elapsed + "ms");
-  console.log("✓ 并行 CDP 端口探测（" + elapsed + "ms，跳过占用端口 " + busyPort + " → " + picked.port + "）");
+  console.log("✓ 并行 CDP 端口探测与 forLaunch 僵死端口跳过（" + elapsed + "ms，" + busyPort + " → " + picked.port + "）");
+
+  // 4b. probePort 使用 Connection: close 短连接，不残留 Keep-Alive 连接
+  let sawCloseHeader = false;
+  const cdpStubHttp = createHttpServer((req, res) => {
+    if (String(req.headers.connection || "").toLowerCase() === "close") sawCloseHeader = true;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ Browser: "stub/1.0", webSocketDebuggerUrl: "ws://127.0.0.1:1/devtools/browser/1" }));
+  });
+  cdpStubHttp.listen(0, "127.0.0.1");
+  await once(cdpStubHttp, "listening");
+  const stubHttpPort = cdpStubHttp.address().port;
+  const probed = await probePort(stubHttpPort);
+  assert.equal(probed?.ok, true);
+  assert.equal(sawCloseHeader, true, "probePort 必须发 Connection: close 避免 Keep-Alive 套接字残留");
+  // forLaunch 即使遇到已有 CDP 端口也必须跳过，寻找真正空闲端口
+  const launchSkipCdp = await pickCdpPort(stubHttpPort, { span: 6, forLaunch: true });
+  assert.equal(launchSkipCdp.state, "free");
+  assert.notEqual(launchSkipCdp.port, stubHttpPort);
+  cdpStubHttp.closeAllConnections();
+  cdpStubHttp.close();
+  console.log("✓ probePort 短连接无 Keep-Alive 残留 & forLaunch 避开已有端口");
+
+  // 4c. injector 启动稳定闸门 + 长驻会话禁止突袭刷新 + 隐藏态自适应降频
+  const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  const wsFrame = (text) => {
+    const body = Buffer.from(text, "utf8");
+    const head = body.length < 126
+      ? Buffer.from([0x81, body.length])
+      : Buffer.from([0x81, 126, (body.length >> 8) & 0xff, body.length & 0xff]);
+    return Buffer.concat([head, body]);
+  };
+  const parseWs = (onMsg) => {
+    let b = Buffer.alloc(0);
+    return (chunk) => {
+      b = Buffer.concat([b, chunk]);
+      for (;;) {
+        if (b.length < 2) return;
+        const op = b[0] & 0x0f;
+        const masked = (b[1] & 0x80) !== 0;
+        let len = b[1] & 0x7f;
+        let off = 2;
+        if (len === 126) { if (b.length < 4) return; len = b.readUInt16BE(2); off = 4; }
+        else if (len === 127) { if (b.length < 10) return; len = Number(b.readBigUInt64BE(2)); off = 10; }
+        const ml = masked ? 4 : 0;
+        if (b.length < off + ml + len) return;
+        const mask = masked ? b.subarray(off, off + 4) : null;
+        off += ml;
+        const payload = Buffer.from(b.subarray(off, off + len));
+        if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+        b = b.subarray(off + len);
+        if (op === 1) onMsg(payload.toString("utf8"));
+      }
+    };
+  };
+
+  const sim = { bootAge: 800, bootReady: "interactive", bootShell: false, cspBlocked: true, vis: "hidden", reloads: 0, sockets: new Set() };
+  const injServer = createHttpServer((req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/json/version") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ Browser: "stub/1.0", webSocketDebuggerUrl: "ws://127.0.0.1:" + injPort + "/devtools/browser/s" }));
+      return;
+    }
+    if (u.pathname === "/json/list") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify([{ id: "MAIN1", type: "page", url: "app://-/index.html", webSocketDebuggerUrl: "ws://127.0.0.1:" + injPort + "/devtools/page/MAIN1" }]));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  injServer.on("upgrade", (req, socket) => {
+    const acc = createHash("sha1").update(req.headers["sec-websocket-key"] + GUID).digest("base64");
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acc + "\r\n\r\n");
+    sim.sockets.add(socket);
+    socket.on("close", () => sim.sockets.delete(socket));
+    socket.on("data", parseWs((txt) => {
+      const msg = JSON.parse(txt);
+      if (msg.method === "Page.reload") {
+        sim.reloads++;
+        sim.cspBlocked = false;
+        socket.write(wsFrame(JSON.stringify({ id: msg.id, result: {} })));
+        setTimeout(() => {
+          try { socket.write(wsFrame(JSON.stringify({ method: "Page.frameNavigated", params: { frame: { url: "app://-/index.html" } } }))); } catch {}
+        }, 15);
+        return;
+      }
+      if (msg.method === "Page.getFrameTree") {
+        socket.write(wsFrame(JSON.stringify({ id: msg.id, result: { frameTree: { frame: { url: "app://-/index.html", loaderId: "L1" } } } })));
+        return;
+      }
+      if (msg.method === "Runtime.evaluate") {
+        const expr = String(msg.params?.expression || "");
+        let val = true;
+        if (expr.length > 4000) val = { ok: true, installed: true, version: "stub" };
+        else if (expr.includes("securitypolicyviolation")) val = sim.cspBlocked ? "csp-blocked" : "ready";
+        else if (expr.includes("document.readyState") && expr.includes("performance.now()")) val = { ready: sim.bootReady, age: sim.bootAge, shell: sim.bootShell };
+        else if (expr.includes("performance.timeOrigin")) val = { o: 1795800000000, a: true, v: sim.vis };
+        else if (expr.includes("__CWE?.panel")) val = true;
+        socket.write(wsFrame(JSON.stringify({ id: msg.id, result: { result: { type: typeof val, value: val } } })));
+        return;
+      }
+      socket.write(wsFrame(JSON.stringify({ id: msg.id, result: {} })));
+    }));
+  });
+  injServer.listen(0, "127.0.0.1");
+  await once(injServer, "listening");
+  const injPort = injServer.address().port;
+  const inj = createInjector({
+    port: injPort,
+    mainUrl: "app://-/index.html",
+    reloadSettleMs: 4000,
+    maxReloadAgeMs: 120000,
+    watchIntervalMs: 80,
+    adaptiveWatch: true,
+    visibleWatchMs: 200,
+    hiddenWatchMs: 450,
+  });
+  try {
+    await inj.start();
+    // 场景 A：刚启动 800ms 且未就绪 → 绝不触发 Page.reload（避免打断 bootstrap-import-main）
+    const rEarly = await inj.apply({ base: "http://127.0.0.1:59999", enabled: true });
+    assert.equal(rEarly.reason, "waiting-for-bootstrap");
+    assert.equal(sim.reloads, 0, "启动期内绝不能调用 Page.reload");
+
+    // 场景 B：长驻会话（已运行 5 分钟）→ 绝不突袭刷新打断 GPT Work
+    sim.bootReady = "complete";
+    sim.bootShell = true;
+    sim.bootAge = 300000;
+    const rOld = await inj.apply({ base: "http://127.0.0.1:59999", enabled: true }, { reason: "event:apply" });
+    assert.equal(rOld.reason, "csp-reload-skipped");
+    assert.equal(sim.reloads, 0, "长驻窗口绝不能触发突袭刷新");
+
+    // 场景 C：冷启动已稳定（age=6s，shell 就绪）→ 允许且仅触发一次重载
+    sim.bootAge = 6000;
+    const rOk = await inj.apply({ base: "http://127.0.0.1:59999", enabled: true }, { reason: "event:apply" });
+    assert.equal(rOk.reason, "reloading");
+    assert.equal(sim.reloads, 1, "稳定后的冷启动主窗口应允许触发 1 次重载");
+
+    // 场景 D：注入成功且页面处于 hidden 态 → 看门狗自动降频至 hiddenWatchMs
+    sim.cspBlocked = false;
+    await inj.apply({ base: "http://127.0.0.1:59999", enabled: true }, { reason: "event:apply" });
+    for (let i = 0; i < 40 && inj.state.watchDelayMs < 450; i++) await new Promise((r) => setTimeout(r, 40));
+    assert.equal(inj.state.pageVisibility, "hidden");
+    assert.equal(inj.state.watchDelayMs, 450, "后台隐藏态看门狗应自动降频至 hiddenWatchMs");
+    console.log("✓ injector 启动稳定闸门、长驻 Work 防刷新与后台隐藏态自动降频");
+  } finally {
+    await inj.stop();
+    for (const s of sim.sockets) { try { s.destroy(); } catch {} }
+    injServer.closeAllConnections();
+    injServer.close();
+  }
 
   // 5. 守护单实例锁 + /shutdown + 空闲自退（在独立 CWE_DATA_DIR 子进程中测，不污染用户真实数据）
   const dataDir = join(tmp, "data");

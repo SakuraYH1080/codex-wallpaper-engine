@@ -522,12 +522,13 @@ async function cmdLaunch() {
   }
 
   const preferred = Number(opt("port") || desiredCdpPort());
-  const pick = await pickCdpPort(preferred);
-  if (pick.state === "cdp") {
-    say("这个端口上已经有一个调试端点在跑了（" + pick.port + "）。");
+  const existing = await pickCdpPort(preferred);
+  if (existing.state === "cdp") {
+    say("这个端口上已经有一个调试端点在跑了（" + existing.port + "）。");
     say("要是 Codex 已经开着，直接用 cwe status；要重开请先退出它。");
     return 0;
   }
+  const pick = await pickCdpPort(preferred, { forLaunch: true });
   const port = pick.port;
   const profile = opt("profile");
 

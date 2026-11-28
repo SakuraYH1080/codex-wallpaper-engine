@@ -65,9 +65,17 @@ export function createInjector({
   onState = null,
   onConnect = null,
   onDisconnect = null,
-  // 看门狗周期。生产用 10s；回归测试会调小到几百毫秒，
-  // 否则「连续 N 次无响应」这条路径单纯等待就要 30 秒以上。
+  // 看门狗基础周期。生产默认 10s，稳定后自适应降频（可见 30s / 后台隐藏 90s）；
+  // 回归测试传 < 1000ms 时自动关闭自适应降频，保证确定性快速验证。
   watchIntervalMs = 10000,
+  adaptiveWatch = watchIntervalMs >= 1000,
+  visibleWatchMs = Math.max(watchIntervalMs, 30000),
+  hiddenWatchMs = Math.max(watchIntervalMs, 90000),
+  // 真实 Codex (app://) 启动后需等待 early-bootstrap / app-server RPC 握手完成，
+  // 过早触发 Page.reload 会打断 bootstrap-import-main 导致主进程启动失败；
+  // 超过 maxReloadAgeMs 的长驻窗口（如休眠唤醒后正在使用 GPT Work）绝不突袭刷新。
+  reloadSettleMs = String(mainUrl || "").startsWith("app://") ? 4500 : 0,
+  maxReloadAgeMs = String(mainUrl || "").startsWith("app://") ? 120000 : Infinity,
 } = {}) {
   // 宿主使用固定的 Codex 主窗口 URL。测试传入独立的本机页面。
   const onMain = mainWindowExpression(mainUrl);
@@ -81,6 +89,8 @@ export function createInjector({
   let lastPayload = null;
   let lastReason = "apply";
   let watchTimer = null;
+  let watchScheduledAt = 0;
+  let watchScheduledDelay = 0;
   // 每个主窗口 target 至多因 CSP 重载一次，避免切换 Work 模式 / 路由时反复刷新页面。
   const reloadAttempts = new Set();
   const hasReloaded = (id) => reloadAttempts.has(id);
@@ -90,6 +100,7 @@ export function createInjector({
     cspBypassed: false, reloadedForCsp: false, visibilityForced: false,
     applyCount: 0, lastAppliedAt: 0, lastError: null,
     retryAttempt: 0, nextRetryIn: 0,
+    pageVisibility: "visible", watchDelayMs: watchIntervalMs,
   };
 
   function pushState() {
@@ -142,7 +153,7 @@ export function createInjector({
       cdp, target, doc: 0, main: true, readyDoc: null, reloadingDoc: null,
       appliedDoc: null, appliedPayload: null, panelSource: null, work: null,
       retryTimer: null, retryAttempt: 0, timeOrigin: null, videoDoc: null, reloadAt: 0,
-      staleTicks: 0,
+      staleTicks: 0, visibility: "visible", stableTicks: 0, skippedOldReload: false,
     };
     session = s;
     reconnectAttempt = 0;
@@ -216,6 +227,29 @@ export function createInjector({
     const health = await cdp.eval(inMain("(" + probeHost.toString() + ")(" + JSON.stringify(url.href) + ")"), { timeoutMs: 12000 });
     if (!isCurrent(s, doc) || health !== "csp-blocked") return health || "waiting-for-document";
     if (!allowReload || reloadAttempts.has(target.id)) return health;
+
+    // 启动稳定闸门 + 长驻会话保护：
+    // 1. Codex 刚启动的 1~3 秒内正处于 early-bootstrap / app-server RPC 握手，此时 Page.reload
+    //    会直接触发 "RPC session was shut down by disposing the main stub" 导致启动失败；
+    // 2. 运行已超过 maxReloadAgeMs 的窗口（如休眠唤醒后正在跑 GPT Work）绝不突袭刷新。
+    if (reloadSettleMs > 0 || Number.isFinite(maxReloadAgeMs)) {
+      const boot = await cdp.eval(
+        inMain("({ready:document.readyState,age:performance.now(),shell:!!document.querySelector('#root [data-app-shell-main-surface],#root main[class*=\"MainContentSurface-\"],#root > div > main.bg-surface')})"),
+        { timeoutMs: 4000 }
+      );
+      if (!isCurrent(s, doc)) return "waiting-for-document";
+      if (!boot) return "waiting-for-bootstrap";
+      if (Number.isFinite(maxReloadAgeMs) && typeof boot.age === "number" && boot.age > maxReloadAgeMs) {
+        if (!s.skippedOldReload) {
+          s.skippedOldReload = true;
+          log("warn", "主窗口已运行 " + Math.round(boot.age / 1000) + "s，为保护当前会话与 Work 模式不触发 CSP 重载");
+        }
+        return "csp-reload-skipped";
+      }
+      if (reloadSettleMs > 0 && (boot.ready !== "complete" || !boot.shell || (typeof boot.age === "number" && boot.age < reloadSettleMs))) {
+        return "waiting-for-bootstrap";
+      }
+    }
 
     const tree = await cdp.send("Page.getFrameTree", {}, 5000);
     const frame = tree.frameTree?.frame;
@@ -304,9 +338,14 @@ export function createInjector({
     scheduleReconnect();
   }
 
+  function staleLimitFor(s) {
+    return (adaptiveWatch && s && s.visibility === "hidden") ? 5 : STALE_TICKS;
+  }
+
   function markStale(s) {
     s.staleTicks = (s.staleTicks || 0) + 1;
-    if (s.staleTicks >= STALE_TICKS) dropStaleSession(s, "连续 " + s.staleTicks + " 次无响应");
+    s.stableTicks = 0;
+    if (s.staleTicks >= staleLimitFor(s)) dropStaleSession(s, "连续 " + s.staleTicks + " 次无响应");
   }
 
   function clearRetry(s) {
@@ -351,15 +390,52 @@ export function createInjector({
     }, delay);
   }
 
-  // 看门狗：单次合并 RPC 同时探测文档 timeOrigin 与运行时存活状态，将周期性 CDP 往返减半。
+  function nextWatchDelay() {
+    if (!adaptiveWatch) return watchIntervalMs;
+    const s = session;
+    if (!s || !state.injected) return watchIntervalMs;
+    if (s.visibility === "hidden" && s.stableTicks >= 1) return hiddenWatchMs;
+    if (s.stableTicks >= 2) return visibleWatchMs;
+    return watchIntervalMs;
+  }
+
+  function scheduleWatch(explicitDelay = null) {
+    if (stopped) return;
+    clearTimeout(watchTimer);
+    const delay = explicitDelay !== null ? explicitDelay : nextWatchDelay();
+    state.watchDelayMs = delay;
+    watchScheduledAt = Date.now();
+    watchScheduledDelay = delay;
+    watchTimer = setTimeout(async () => {
+      watchTimer = null;
+      if (stopped) return;
+      // 休眠 / App Nap 唤醒检测：墙钟跳变超过预期 15s 以上说明系统刚恢复，
+      // 先清零僵死计数并给 Codex 6s 喘息恢复网络与 Work 执行器，再轻探一次。
+      const wallElapsed = watchScheduledAt ? Date.now() - watchScheduledAt : delay;
+      if (adaptiveWatch && watchScheduledDelay > 0 && wallElapsed > watchScheduledDelay + 15000) {
+        if (session) {
+          session.staleTicks = 0;
+          session.stableTicks = 0;
+        }
+        log("info", "检测到系统休眠或挂起恢复（间隔 " + Math.round(wallElapsed / 1000) + "s），延后 6s 恢复检测");
+        scheduleWatch(6000);
+        return;
+      }
+      try { await watchTick(); } catch {}
+      scheduleWatch();
+    }, delay);
+  }
+
+  // 看门狗：单次合并 RPC 同时探测 timeOrigin、运行时存活与页面可见性，后台隐藏态自动降频减负。
   async function watchTick() {
     const s = session;
     if (stopped || !s || s.work) return;
+    const evalTimeout = (adaptiveWatch && s.visibility === "hidden") ? 8000 : 3000;
     let probe = null;
     try {
       probe = await s.cdp.eval(
-        inMain("({o:performance.timeOrigin,a:!!(window.__CWE&&window.__CWE.version)})"),
-        { timeoutMs: 3000 }
+        inMain("({o:performance.timeOrigin,a:!!(window.__CWE&&window.__CWE.version),v:document.visibilityState})"),
+        { timeoutMs: evalTimeout }
       );
       s.staleTicks = 0;
     } catch {
@@ -369,6 +445,9 @@ export function createInjector({
     if (stopped || session !== s || !isCurrent(s)) return;
     const origin = (probe && typeof probe === "object") ? probe.o : probe;
     const alive = (probe && typeof probe === "object") ? probe.a === true : true;
+    const vis = (probe && typeof probe === "object" && typeof probe.v === "string") ? probe.v : s.visibility;
+    s.visibility = vis;
+    state.pageVisibility = vis;
     if (typeof origin === "number" && origin > 0 && origin !== s.timeOrigin) {
       const first = s.timeOrigin === null;
       s.timeOrigin = origin;
@@ -381,6 +460,7 @@ export function createInjector({
         s.panelSource = null;
         s.appliedDoc = null;
         s.videoDoc = null;
+        s.stableTicks = 0;
         log("info", "检测到主窗口已重新加载，重新注入");
       }
     }
@@ -390,8 +470,11 @@ export function createInjector({
       s.appliedDoc = null;
       s.readyDoc = null;
       s.panelSource = null;
+      s.stableTicks = 0;
       state.lastAppliedAt = 0;
       if (wasApplied) log("info", "主窗口里找不到运行时（页面被重载或清空过），重新注入一次");
+    } else if (s.appliedDoc === s.doc && s.appliedPayload === lastPayload && state.lastAppliedAt) {
+      s.stableTicks = Math.min(100, (s.stableTicks || 0) + 1);
     }
     if (s.retryTimer) return;
     if (s.appliedDoc !== s.doc || s.appliedPayload !== lastPayload || !state.lastAppliedAt) flush(s);
@@ -408,10 +491,11 @@ export function createInjector({
           if (!isCurrent(s, doc)) continue;
           if (ready !== "ready") {
             out = { ok: false, reason: ready };
-            state.lastError = ready === "reloading" || ready === "waiting-for-document" ? null : ready;
+            const quiet = ready === "reloading" || ready === "waiting-for-document" || ready === "waiting-for-bootstrap";
+            state.lastError = quiet ? null : ready;
             if (state.lastError && s.retryAttempt === 0) log("warn", "主窗口暂未注入: " + ready);
-            // reloading 交给重载后的 frameNavigated 接力；其余情况必须自己排重试。
-            if (ready !== "reloading") scheduleRetry(s, doc, ready);
+            // reloading 交给重载后的 frameNavigated 接力；长驻窗口跳过重载后不再死循环刷屏。
+            if (ready !== "reloading" && ready !== "csp-reload-skipped") scheduleRetry(s, doc, ready);
             pushState();
             return out;
           }
@@ -473,6 +557,7 @@ export function createInjector({
       s.appliedDoc = null;
       s.readyDoc = null;
       s.panelSource = null;
+      if (reason === "event:apply") { s.reloadingDoc = null; s.reloadAt = 0; }
       state.lastAppliedAt = 0;
     }
     return flush(s);
@@ -524,7 +609,7 @@ export function createInjector({
 
   async function start() {
     stopped = false;
-    if (!watchTimer) watchTimer = setInterval(() => { watchTick().catch(() => {}); }, watchIntervalMs);
+    scheduleWatch();
     await tryConnect();
     return { ...state };
   }
@@ -534,7 +619,7 @@ export function createInjector({
     connectionEpoch++;
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
-    clearInterval(watchTimer);
+    clearTimeout(watchTimer);
     watchTimer = null;
     const s = session;
     clearRetry(s);

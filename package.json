@@ -1,6 +1,6 @@
 {
   "name": "codex-wallpaper-engine",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "A wallpaper layer for the Codex desktop app: your own images and videos behind a translucent UI, with liquid glass, fonts, click FX, parallax and a mascot — injected over CDP without touching the app bundle.",
   "type": "module",
   "license": "MIT",

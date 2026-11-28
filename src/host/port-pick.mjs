@@ -60,7 +60,7 @@ export function portListening(port, host = "127.0.0.1", timeoutMs = 350) {
  * 返回 { port, state, info }，永不 reject —— 挑不到就把 preferred 交回去，
  * 让上层照旧试，失败也有日志可看。
  */
-export async function pickCdpPort(preferred = 9333, { span = 12, host = "127.0.0.1" } = {}) {
+export async function pickCdpPort(preferred = 9333, { span = 12, host = "127.0.0.1", forLaunch = false } = {}) {
   const start = clampPort(preferred);
   const candidates = [];
   for (let i = 0; i < span; i++) {
@@ -70,13 +70,25 @@ export async function pickCdpPort(preferred = 9333, { span = 12, host = "127.0.0
 
   // 快路径：先查首选端口，99% 情况下一次命中，避免并发扫 12 个端口。
   const firstListening = await portListening(start, host, 250);
+  if (forLaunch) {
+    // 即将启动新 Codex 实例：必须拿到真正空闲端口，绝不把新实例绑到已有进程或
+    // 子进程（如 SkyComputerUseService）遗留继承的半僵监听端口上。
+    if (!firstListening) return { port: start, state: "free", info: null };
+    const rest = candidates.slice(1);
+    const listened = await Promise.all(rest.map((p) => portListening(p, host, 250)));
+    for (let i = 0; i < rest.length; i++) {
+      if (!listened[i]) return { port: rest[i], state: "free", info: null };
+    }
+    return { port: start, state: "busy", info: null };
+  }
+
   if (firstListening) {
     const info = await probePort(start, { timeoutMs: 600 });
     if (info) return { port: start, state: "cdp", info };
   }
 
-  // 并行检测其余候选端口：只对正在监听的端口发 HTTP /json/version，
-  // 既避免 12×1.5s=18s 串行卡顿，又保证已存在 CDP 优先于空闲端口。
+  // 并行检测其余候选端口：只对正在监听的端口发短连接 /json/version，
+  // 既避免 12×1.5s=18s 串行卡顿，又能自动跳过继承遗留的僵死 LISTEN 端口。
   const rest = candidates.slice(1);
   const listened = await Promise.all(rest.map((p) => portListening(p, host, 250)));
   const cdpChecks = await Promise.all(

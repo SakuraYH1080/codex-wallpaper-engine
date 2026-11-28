@@ -2,10 +2,29 @@
 
 ## 当前版本
 - 已开源：<https://github.com/SakuraYH1080/codex-wallpaper-engine>（MIT）
-- `package.json` 与 `.codex-plugin/plugin.json` 均 **0.11.0**
+- `package.json` 与 `.codex-plugin/plugin.json` 均 **0.11.1**
 - `src/inject/runtime.js` **0.8.10**（隐藏自动暂停视频与 rAF、fxTrail 按时间老化停转、去冗余 `blur(0px)` / `scale(1)` 提升 Retina 锐度）
 - `src/inject/panel.js` **0.17.9 / native-22-perf**（去永久 1.5s `entrySweep` 轮询，侧栏 `MutationObserver` 80ms 合并防抖）
-- `bin/cwe-watch.mjs` + `src/host/lock.mjs`：单进程按需托管宿主 + 原子文件锁 + 零 fork `SingletonLock` 监听 + macOS LaunchServices 启动（保护 GPT Work 模式 / TCC 权限）
+- `bin/cwe-watch.mjs` + `src/host/cdp.mjs` + `src/host/port-pick.mjs` + `src/host/injector.mjs`：PID 绑定端口监听 + 短连接探测 + 启动稳定闸门 + 休眠/后台自适应降频
+
+## 2026-11-28 · 0.11.1：端口监听规则重构、启动期防中断与长时静置/休眠保护
+
+### 实机日志定位到的根因
+1. **启动期过早 `Page.reload()` 打断 Electron 主进程握手**：真机 `30960` 日志证实，Codex 启动仅 1.4s 时 `injector` 立即触发 CSP 重载，直接导致 `Desktop bootstrap failed to start the main app: RPC session was shut down by disposing the main stub (phase=bootstrap-import-main)`。
+2. **端口监听与 Keep-Alive 套接字残留**：`cwe-watch.mjs` 每 8s 用全局 `fetch()` 轮询 `/json/version`，在 `9333` 上额外长期占用一条 Keep-Alive TCP 连接；且在长时静置/App Nap/休眠期间易因超时误判端口关闭而拆毁宿主，唤醒后换端口重连；此外 `SkyComputerUseService` 会继承父进程 `9333` LISTEN FD，退出瞬间若未跳过僵死端口会导致下次启动冲突。
+3. **后台隐藏态每 10s 高频 `Runtime.evaluate`**：长时后台静置时 3s 超时反复误判僵死会话并重连 CDP。
+
+### 改法
+- **PID 绑定端口监听规则**（`bin/cwe-watch.mjs`）：Codex 存活且托管宿主运行时完全停止对 CDP 端口的周期 HTTP 轮询（0 额外 TCP 连接、0 网络 I/O、0 `/bin/ps` fork，仅每 5s 纯 `isPidAlive` 检查），绝不在休眠/App Nap 期间拆毁宿主；Codex 主进程退出后 2s 内立即关闭托管宿主释放端口；重开 Codex 前缓冲 600ms 并使用 `pickCdpPort(..., { forLaunch: true })` 严格选取空闲端口，CDP 就绪后再缓冲 2.5s 让 `early-bootstrap` 完成。
+- **短连接 CDP 探测**（`src/host/cdp.mjs`、`src/host/port-pick.mjs`）：新增基于 `node:http`（`agent:false` + `Connection:close`）的 `httpGetJson`，`probePort` / `listPages` 不再经 undici 池保留 Keep-Alive 连接；`pickCdpPort` 支持 `forLaunch: true` 自动避开占用或继承僵死的端口。
+- **启动稳定闸门与休眠唤醒保护**（`src/host/injector.mjs`）：`app://` 目标在 `readyState === "complete"`、主壳就绪且运行满 4.5s 后才允许首次 CSP 重载；运行超过 2 分钟的长驻/唤醒窗口绝不突袭重载；看门狗改为自适应定时（可见稳定 30s、后台隐藏 90s + 8s 超时 + 5 次容错）并支持系统休眠墙钟跳变检测（唤醒后延后 6s 恢复检测）。
+- **HTTP 宿主连接回收**（`src/host/server.mjs`）：设置 `keepAliveTimeout = 5000`、`headersTimeout = 10000`。
+
+### 回归验证
+- `tools/test-process-hygiene.mjs` 新增 3 组专项断言（`forLaunch` 跳过僵死端口、`probePort` `Connection: close` 短连接、`injector` 启动稳定闸门 / 长驻会话防刷新 / 后台隐藏态自动降频）。
+- `npm test` 全部 7 项通过，`npm run test:renderer` 无头 Chrome 7 项全绿。
+
+---
 
 ## 2026-11-28 · 0.11.0：单进程治理、GPT Work 模式兼容与全面性能优化
 

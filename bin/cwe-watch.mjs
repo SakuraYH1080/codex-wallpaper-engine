@@ -1,21 +1,23 @@
 #!/usr/bin/env node
 /**
- * bin/cwe-watch.mjs —— 轻量单进程看门人 + 按需托管宿主守护
+ * bin/cwe-watch.mjs —— 轻量单进程看门人 + 按需托管宿主守护（PID 绑定端口监听版）
  *
- * 相比旧版的核心改进：
- *   1. 单进程合并：不再额外 fork/detach 第二个 Node 守护进程；仅在 Codex 带调试端口
- *      运行时在进程内按需托管宿主（startDaemon），Codex 退出后自动关闭 HTTP 与 CDP，
- *      全程最多只占 1 个 Node 进程，且通过 watch.lock + daemon.lock 保证严格单实例。
- *   2. 零 fork 快路径：优先通过 Chromium SingletonLock（readlinkSync）+ fs.watch +
- *      process.kill(pid, 0) 感知 Codex 启停，取代旧版每 500ms 全机 fork /bin/ps
- *      （每小时 7200 次子进程）与 osascript System Events 轮询。
- *   3. 保护 GPT Work 模式 / Computer Use / 后台会话：
- *      · 彻底移除「主窗口不在就杀掉稳定运行中的 Codex」逻辑，不再误杀 Work 模式、
- *        独立浮窗、最小化或 Cmd+W 后仍在后台跑任务的 Codex；
- *      · 重启 Codex 时先用 lstatSync 清理死进程遗留的悬空 SingletonLock，再走 macOS
- *        LaunchServices（/usr/bin/open -a <bundle> --args ...），保留应用自身的 TCC
- *        权限归属（屏幕录制 / 辅助功能 / 自动化 / Work with Apps）、Interactive QoS
- *        与完整用户环境，避免继承 LaunchAgent 的 Background 降频与精简 PATH。
+ * 端口监听与低占用规则：
+ *   1. 单进程合并 + 严格单实例：watch.lock + daemon.lock 保证全程最多 1 个 Node 进程。
+ *   2. PID 绑定端口监听（核心改进）：
+ *      · Codex 存活且托管宿主已运行期间：不再每 8s HTTP 轮询 /json/version，
+ *        0 额外 TCP 连接、0 网络 I/O、0 /bin/ps 子进程，仅每 5s 做一次 process.kill(pid, 0)；
+ *      · 休眠 / 长时间不用 / App Nap 期间绝不误判「端口关闭」而拆毁宿主，
+ *        避免唤醒后更换本地端口或再次触发 Page.reload 打断 GPT Work；
+ *      · Codex 主进程真正退出后立即关闭托管宿主，2s 内释放 HTTP 端口与 CDP 套接字。
+ *   3. 防僵尸端口冲突与启动期避让：
+ *      · 重开 Codex 前等待 600ms 让子进程释放端口，并用 pickCdpPort(..., { forLaunch: true })
+ *        强制挑选真正空闲端口（避开 SkyComputerUseService 等子进程继承遗留的僵死 LISTEN 端口）；
+ *      · 端口打开后给 Electron 预留启动缓冲，再连入 CDP，彻底避开 bootstrap-import-main 窗口期；
+ *      · 所有 /json/version 探测均走短连接（agent:false + Connection:close），不残留 Keep-Alive 连接。
+ *   4. 保护 GPT Work / Computer Use：
+ *      · 经 macOS LaunchServices（/usr/bin/open -a）启动，保留完整 TCC 权限与用户环境；
+ *      · 绝不因主窗口隐藏/切换/无页面而杀死已稳定运行的 Codex。
  *
  * 日志：~/.codex-wallpaper-engine/watch.log
  * 开机自启：node bin/cwe.mjs autostart on
@@ -27,6 +29,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { findAppBinary } from "../src/host/app-path.mjs";
 import { startDaemon, readRuntime } from "../src/host/daemon.mjs";
+import { probePort } from "../src/host/cdp.mjs";
 import { pickCdpPort } from "../src/host/port-pick.mjs";
 import {
   acquireLock,
@@ -44,18 +47,22 @@ const WATCH_LOG = join(DATA_DIR, "watch.log");
 const WATCH_LOCK_PATH = join(DATA_DIR, "watch.lock");
 const LOG_MAX = 1024 * 1024;
 
-// 自适应轮询间隔：
-// - Codex 稳定运行时只做零 fork 的 process.kill(pid, 0) 检查，2.5s 一次；
-// - Codex 未运行时依靠 fs.watch + SingletonLock 读软链，1.5s 轻巡，10s 才做一次兜底 ps。
-const IDLE_TICK_MS = 1500;
-const RUNNING_TICK_MS = 2500;
-const FALLBACK_PS_MS = 10000;
+// 自适应巡检节奏：
+// - Codex 存活且宿主已托管：5s 一次纯 isPidAlive(pid) 系统调用（零 fork、零网络、零读盘）；
+// - Codex 存活但等待 CDP 就绪：1.5s 一次短连接探活；
+// - Codex 未运行：2s 轻巡（fs.watch 毫秒级唤醒），30s 才做一次兜底全机 ps。
+const IDLE_TICK_MS = 2000;
+const RUNNING_WAIT_CDP_MS = 1500;
+const RUNNING_HOSTED_TICK_MS = 5000;
+const FALLBACK_PS_MS = 30000;
 const APP_CACHE_MS = 60000;
+const CFG_STAT_MS = 5000;
 const LAUNCH_WINDOW_SEC = 5;
-const SWAP_COOLDOWN_MS = 15000;
-const HOST_PROBE_MS = 8000;
+const SWAP_COOLDOWN_MS = 20000;
+const POST_QUIT_SETTLE_MS = 600;
+const POST_CDP_BOOT_SETTLE_MS = 2500;
 const HOST_START_COOLDOWN_MS = 12000;
-const HOST_IDLE_CLOSE_MS = 20000;
+const HOST_EXIT_GRACE_MS = 2000;
 const NO_CDP_NOTE_MS = 60000;
 const GRACEFUL_QUIT_MS = 8000;
 const LAUNCH_WINDOW_WAIT_MS = 25000;
@@ -82,16 +89,19 @@ function log(msg) {
   if (process.stdout.isTTY) process.stdout.write(line + "\n");
 }
 
-// ---- 配置与可执行文件缓存（按 mtime / TTL，不再每拍重读） ----
+// ---- 配置与可执行文件缓存（按节流 stat / mtime / TTL） ----
 
-let cfgCache = { mtimeMs: -1, value: {} };
-function readConfig() {
+let cfgCache = { checkedAt: 0, mtimeMs: -1, value: {} };
+function readConfig({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && now - cfgCache.checkedAt < CFG_STAT_MS) return cfgCache.value;
+  cfgCache.checkedAt = now;
   try {
     const st = statSync(CONFIG_PATH);
     if (st.mtimeMs === cfgCache.mtimeMs) return cfgCache.value;
     const j = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
     const val = j && typeof j === "object" ? j : {};
-    cfgCache = { mtimeMs: st.mtimeMs, value: val };
+    cfgCache = { checkedAt: now, mtimeMs: st.mtimeMs, value: val };
     return val;
   } catch {
     return cfgCache.value || {};
@@ -128,7 +138,7 @@ function parseMainCmd(cmd, binary) {
   return { hasPort: !!mPort, port: mPort ? Number(mPort[1]) : 0 };
 }
 
-/** 全机扫描兜底（仅在 SingletonLock 未命中且到达低频间隔时调用）。 */
+/** 全机扫描兜底（仅在 SingletonLock 未命中且到达低频 30s 间隔时调用）。 */
 function scanMainProcesses(binary) {
   let out = "";
   try {
@@ -158,9 +168,9 @@ function scanMainProcesses(binary) {
  * 零 fork 优先探测 Codex 主进程：
  *   1. 若已追踪的 PID 仍活着 → 直接复用（0 次子进程调用）；
  *   2. 读 Chromium SingletonLock 软链获取 PID → 只在发现新 PID 时查单进程 ps -p；
- *   3. 否则每 FALLBACK_PS_MS 才做一次全机 ps 兜底。
+ *   3. 否则每 FALLBACK_PS_MS (30s) 才做一次全机 ps 兜底。
  */
-let tracked = null; // { pid, hasPort, port, etimeSec, seenAt }
+let tracked = null; // { pid, etime, etimeSec, hasPort, port, seenAt }
 let lastFullScanAt = 0;
 
 function detectMainProcess(app, { forceScan = false } = {}) {
@@ -241,11 +251,9 @@ async function gracefulQuit(bundle, pid, timeoutMs) {
   return quitAndWait(pid, 2000);
 }
 
+/** 一次性短连接检测 CDP 端口是否真正可用（不留 Keep-Alive TCP 连接）。 */
 async function cdpAlive(port) {
-  try {
-    const res = await fetch("http://127.0.0.1:" + port + "/json/version", { signal: AbortSignal.timeout(1200) });
-    return res.ok;
-  } catch { return false; }
+  return !!(await probePort(port, { timeoutMs: 1200 }));
 }
 
 async function externalHostAlive() {
@@ -253,7 +261,10 @@ async function externalHostAlive() {
   if (!rt || rt.pid === process.pid) return false;
   if (!isPidAlive(rt.pid)) return false;
   try {
-    const res = await fetch(rt.url + "/wallpaper-engine/status", { signal: AbortSignal.timeout(1200) });
+    const res = await fetch(rt.url + "/wallpaper-engine/status", {
+      signal: AbortSignal.timeout(1200),
+      headers: { connection: "close" },
+    });
     return res.ok;
   } catch { return false; }
 }
@@ -272,15 +283,16 @@ function notify(title, body) {
   } catch { return false; }
 }
 
-// ---- 进程内按需托管宿主（合并成 1 个 Node 进程） ----
+// ---- 进程内按需托管宿主（严格绑定 Codex PID 生命周期） ----
 
 let hostedDaemon = null;
 let hostedCdpPort = 0;
-let cdpMissingSince = 0;
+let hostedForPid = 0;
+let codexExitedSince = 0;
 let pausedForCodexPid = 0;
 let lastHostStartAt = 0;
-let lastHostProbeAt = 0;
 let lastNoCdpNoteAt = 0;
+let lastLaunchedPort = 0;
 
 async function ensureHostedDaemon(port, codexPid) {
   if (hostedDaemon) {
@@ -288,6 +300,7 @@ async function ensureHostedDaemon(port, codexPid) {
       log("info CDP 端口变化（" + hostedCdpPort + " → " + port + "），重建托管宿主");
       await stopHostedDaemon("port-changed");
     } else {
+      hostedForPid = codexPid || hostedForPid;
       return true;
     }
   }
@@ -306,6 +319,7 @@ async function ensureHostedDaemon(port, codexPid) {
         if (hostedDaemon === d) {
           hostedDaemon = null;
           hostedCdpPort = 0;
+          hostedForPid = 0;
         }
         if (reason === "http-shutdown") {
           pausedForCodexPid = tracked?.pid || codexPid || -1;
@@ -315,8 +329,9 @@ async function ensureHostedDaemon(port, codexPid) {
     });
     hostedDaemon = d;
     hostedCdpPort = d.cdpPort || port;
-    cdpMissingSince = 0;
-    log("info 已在进程内启动托管宿主 " + d.url + "（CDP " + hostedCdpPort + "）");
+    hostedForPid = codexPid || 0;
+    codexExitedSince = 0;
+    log("info 已在进程内启动托管宿主 " + d.url + "（CDP " + hostedCdpPort + (hostedForPid ? " · Codex pid=" + hostedForPid : "") + "）");
     return true;
   } catch (e) {
     if (e && e.code === "CWE_ALREADY_RUNNING") {
@@ -328,11 +343,12 @@ async function ensureHostedDaemon(port, codexPid) {
   }
 }
 
-async function stopHostedDaemon(reason = "codex-idle") {
+async function stopHostedDaemon(reason = "codex-closed") {
   const d = hostedDaemon;
   if (!d) return;
   hostedDaemon = null;
   hostedCdpPort = 0;
+  hostedForPid = 0;
   try {
     await d.close(reason);
   } catch (e) {
@@ -377,15 +393,12 @@ async function tick() {
   const app = getAppBinary();
   const proc = detectMainProcess(app);
 
-  // 如果 Codex 换了新 PID，解除上一次 cwe stop 的暂停标记
-  if (pausedForCodexPid && proc && proc.pid !== pausedForCodexPid) {
-    pausedForCodexPid = 0;
-  }
-  if (pausedForCodexPid && !proc) {
+  // 如果 Codex 换了新 PID 或退出，解除上一次 cwe stop 的暂停标记
+  if (pausedForCodexPid && (!proc || proc.pid !== pausedForCodexPid)) {
     pausedForCodexPid = 0;
   }
 
-  // ---- 一、刚通过 Dock 启动且无调试端口 → 温和退出并用 LaunchServices 带端口重开 ----
+  // ---- 一、刚通过 Dock 启动且无调试端口 → 温和退出并通过 LaunchServices 在空闲端口重开 ----
   if (autoRelaunch && app?.bundle && proc && !proc.hasPort) {
     const ageSec = proc.etimeSec;
     if (ageSec !== null && ageSec <= LAUNCH_WINDOW_SEC) {
@@ -395,14 +408,20 @@ async function tick() {
         log("info 发现刚启动的 Codex pid=" + proc.pid + "（" + proc.etime + "）无调试端口，温和退出并通过 LaunchServices 带端口重开");
         if (await gracefulQuit(app.bundle, proc.pid, GRACEFUL_QUIT_MS)) {
           tracked = null;
+          // 给 LaunchServices 与子进程一点退场缓冲，避免旧子进程还占着端口或单例文件
+          await sleep(POST_QUIT_SETTLE_MS);
           const single = clearStaleSingleton(app.bundle);
           log("info 单例自检: " + single);
-          const pick = await pickCdpPort(preferredPort);
+          // 强制选真正空闲端口，避开 SkyComputerUseService 等子进程继承遗留的僵死 LISTEN 端口
+          const pick = await pickCdpPort(preferredPort, { forLaunch: true });
           const launchPort = pick.port;
+          lastLaunchedPort = launchPort;
+          if (launchPort !== preferredPort) {
+            log("info 首选端口 " + preferredPort + " 被占用或未释放，改用空闲端口 " + launchPort);
+          }
           const launched = launchCodexApp(app, launchPort, { log });
           if (launched.ok) {
             log("info 已通过 " + launched.method + " 以 --remote-debugging-port=" + launchPort + " 启动 Codex");
-            // 等待新进程与 CDP 就绪（仅在本次重开后等待，不干涉已稳定运行的会话）
             const deadline = Date.now() + LAUNCH_WINDOW_WAIT_MS;
             let ready = false;
             while (!stopping && Date.now() < deadline) {
@@ -410,7 +429,9 @@ async function tick() {
               await sleep(500);
             }
             if (ready) {
-              log("info 新实例 CDP 端口 " + launchPort + " 已就绪");
+              log("info 新实例 CDP 端口 " + launchPort + " 已就绪，等待 bootstrap 稳定后接管");
+              // 给 Electron early-bootstrap / app-server 留足启动时间再挂 CDP
+              await sleep(POST_CDP_BOOT_SETTLE_MS);
               detectMainProcess(app, { forceScan: true });
             } else {
               log("warn " + Math.round(LAUNCH_WINDOW_WAIT_MS / 1000) + "s 内未检测到新实例 CDP 端口 " + launchPort + "，保留进程继续观察");
@@ -432,31 +453,48 @@ async function tick() {
     }
   }
 
-  // ---- 二、按需托管宿主守护（有 CDP 才运行，无 CDP 自动释放） ----
-  const activePort = (proc && proc.hasPort && proc.port) ? proc.port : preferredPort;
-  const now = Date.now();
-  if (now - lastHostProbeAt >= HOST_PROBE_MS || (proc?.hasPort && !hostedDaemon)) {
-    lastHostProbeAt = now;
-    const hasCdp = await cdpAlive(activePort);
-    if (hasCdp) {
-      cdpMissingSince = 0;
-      await ensureHostedDaemon(activePort, proc?.pid || 0);
-    } else {
-      if (hostedDaemon) {
-        if (!cdpMissingSince) cdpMissingSince = now;
-        if (now - cdpMissingSince >= HOST_IDLE_CLOSE_MS) {
-          log("info 调试端口 " + activePort + " 已关闭超过 " + Math.round(HOST_IDLE_CLOSE_MS / 1000) + "s，自动关闭托管宿主释放资源");
-          await stopHostedDaemon("codex-closed");
-          cdpMissingSince = 0;
-        }
-      } else if (proc?.hasPort && now - lastNoCdpNoteAt > NO_CDP_NOTE_MS) {
-        lastNoCdpNoteAt = now;
-        log("info 等待 Codex 调试端口 " + activePort + " 就绪");
-      }
+  // ---- 二、PID 绑定的按需宿主托管规则 ----
+  // 规则 A：Codex 主进程存活且已带调试端口
+  if (proc && proc.hasPort) {
+    codexExitedSince = 0;
+    const activePort = proc.port || lastLaunchedPort || preferredPort;
+    // 宿主已经为当前 PID 托管在同一端口：完全静默，不再发任何 HTTP 探针到 CDP 端口！
+    if (hostedDaemon && hostedCdpPort === activePort && (!hostedForPid || hostedForPid === proc.pid)) {
+      hostedForPid = proc.pid;
+      return RUNNING_HOSTED_TICK_MS;
     }
+    // 换了新 PID 或尚未启动宿主：短连接确认 CDP 就绪后拉起
+    if (hostedDaemon && hostedForPid && hostedForPid !== proc.pid) {
+      log("info Codex 进程换代（" + hostedForPid + " → " + proc.pid + "），刷新托管宿主");
+      await stopHostedDaemon("codex-replaced");
+    }
+    if (pausedForCodexPid === proc.pid) return RUNNING_HOSTED_TICK_MS;
+    if (await cdpAlive(activePort)) {
+      await ensureHostedDaemon(activePort, proc.pid);
+      return RUNNING_HOSTED_TICK_MS;
+    }
+    const now = Date.now();
+    if (now - lastNoCdpNoteAt > NO_CDP_NOTE_MS) {
+      lastNoCdpNoteAt = now;
+      log("info 等待 Codex pid=" + proc.pid + " 调试端口 " + activePort + " 就绪");
+    }
+    return RUNNING_WAIT_CDP_MS;
   }
 
-  return proc ? RUNNING_TICK_MS : IDLE_TICK_MS;
+  // 规则 B：无带端口的 Codex 进程在跑（已退出或仅剩无端口进程）
+  if (hostedDaemon) {
+    const now = Date.now();
+    if (!codexExitedSince) codexExitedSince = now;
+    if (now - codexExitedSince >= HOST_EXIT_GRACE_MS) {
+      log("info Codex 已退出，关闭托管宿主释放本地端口与连接");
+      await stopHostedDaemon("codex-closed");
+      codexExitedSince = 0;
+      lastLaunchedPort = 0;
+    }
+    return IDLE_TICK_MS;
+  }
+
+  return proc ? RUNNING_HOSTED_TICK_MS : IDLE_TICK_MS;
 }
 
 /** 监听 Application Support 目录，Codex 写入 SingletonLock 时零延迟唤醒。 */
@@ -491,7 +529,7 @@ async function main() {
   }
 
   rotate();
-  log("info 看门人启动 pid=" + process.pid + "（单进程按需托管模式）");
+  log("info 看门人启动 pid=" + process.pid + "（PID 绑定端口监听 · 单进程托管模式）");
 
   const watchers = startSingletonWatchers(getAppBinary());
 
